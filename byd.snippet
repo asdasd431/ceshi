@@ -1,0 +1,24 @@
+# ============================================================
+# 比亚迪 App 每日签到 — Quantumult X 配置片段（2026-12-01 更新版）
+# 把下面三段分别加到你 QX 配置的对应段落里。
+# 注意：script-path 里的链接要换成你自己的脚本地址
+#       （把 byd_sign.js 传到你自己的 GitHub / Gist 后用 raw 链接，
+#         或者把脚本文件放进 QX 的 Scripts 文件夹后只写文件名 byd_sign.js）
+# 旧版 byd_checkin.js 已作废，不要再用：它会把查询请求也存下来。
+# ============================================================
+
+# ---- 1) 定时任务：每天 08:05 自动签到 ----
+[task_local]
+5 8 * * * byd_sign.js, tag=比亚迪签到, enabled=true
+
+# ---- 2) 重写：抓你手动签到那一次的真实请求 ----
+# 只匹配 URL 里带签到关键词的请求，避免乱抓；
+# 用 script-request-body（新版脚本要保存请求体，只抓请求头不够）
+# 脚本本身只存 POST 动作请求，info/status/list/record/calendar 类查询请求会自动跳过
+[rewrite_local]
+^https?:\/\/[^\s]*(sign|checkin|check-in|qiandao|attendance)[^\s]* url script-request-body byd_sign.js
+
+# ---- 3) MitM 主机名 ----
+# 先加上比亚迪常见域名；如果抓不到，看 README 第 2 步确认你那个 App 的真实域名再补上
+[mitm]
+hostname = %APPEND% *.bydauto.com.cn, *.byd.com.cn, *.bydauto.com, *.dilink.com.cn

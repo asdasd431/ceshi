@@ -1,0 +1,178 @@
+/**
+ * 比亚迪 APP 每日签到 —— Quantumult X 脚本（抓包回放版）
+ * ============================================================
+ * 原理：
+ *   比亚迪 APP 的签到接口带签名参数，没有公开的协议脚本。
+ *   本脚本不猜接口：你先在 APP 里手动签到一次，脚本把那次
+ *   “真实签到请求”的 URL、请求头、请求体原样存下来；
+ *   之后每天定时把这个请求原样重发一次，完成签到。
+ *
+ * 使用步骤：
+ *   1. 把本文件放到 QX 的 Scripts 目录（或用远程链接引用）。
+ *   2. 按文件末尾的配置示例，把重写规则和定时任务加到 QX 配置里，
+ *      并把 [mitm] 主机名、重写正则换成你抓包看到的真实域名
+ *      （见下方“如何找到真实域名”）。
+ *   3. 开启 QX 的 MitM 和重写，打开比亚迪 APP，手动签到一次。
+ *      收到通知「比亚迪签到请求抓取成功」即表示样本已保存。
+ *   4. 之后每天 08:05 定时任务会自动重放签到，并推送结果通知。
+ *      抓样本的重写规则可以保留（样本过期时重新手动签到一次即可刷新）。
+ *
+ * 如何找到真实域名：
+ *   QX → 工具&分析 → HTTP 请求分析（或开启 MitM 后打开 APP 签到页），
+ *   在请求列表里找签到时发出的那条请求，记下它的域名和路径，
+ *   把域名填到 [mitm] hostname，把路径特征填到下方 KEYWORD 正则。
+ *
+ * 注意：
+ *   - 若比亚迪的签到请求带一次性时间戳/随机数签名，重放可能被服务器拒绝；
+ *     出现这种情况说明协议回放走不通，只能改用 UI 自动化方案。
+ *   - 登录态过期（一般数周）后会签到失败，重新手动签到一次刷新样本即可。
+ */
+
+// ============ 可配置区 ============
+// 签到请求的 URL 特征（正则）。默认匹配路径中带 sign / checkin / qiandao 的请求。
+const KEYWORD = /sign|checkin|qiandao/i;
+// 查询类接口的路径特征：状态/日历/记录查询不是签到动作本身，抓到也不能用来签到，直接跳过。
+const QUERY_LIKE = /info|status|list|record|calendar|query|detail|history/i;
+// $prefs 存储键名，一般不用改。
+const KEY_URL = "byd_sign_url";
+const KEY_HEADERS = "byd_sign_headers";
+const KEY_BODY = "byd_sign_body";
+const KEY_METHOD = "byd_sign_method";
+// =================================
+
+const isCapture = typeof $request !== "undefined";
+
+if (isCapture) {
+  capture();
+} else {
+  sign();
+}
+
+// ---------- 抓样本模式（重写触发） ----------
+function capture() {
+  try {
+    const url = $request.url || "";
+    if (!KEYWORD.test(url)) {
+      $done({});
+      return;
+    }
+    // 只抓“动作”请求：必须是 POST，且不能是状态/记录查询类接口。
+    // 已签到状态下点开签到页通常只会发查询请求，抓到它重放也不会签到。
+    const method0 = ($request.method || "").toUpperCase();
+    if (method0 !== "POST" || QUERY_LIKE.test(url)) {
+      console.log("[比亚迪签到] 跳过非签到动作请求: " + method0 + " " + url);
+      $done({});
+      return;
+    }
+    const headers = $request.headers || {};
+    const body = $request.body || "";
+    const method = $request.method || "POST";
+
+    $prefs.setValueForKey(url, KEY_URL);
+    $prefs.setValueForKey(JSON.stringify(headers), KEY_HEADERS);
+    $prefs.setValueForKey(body, KEY_BODY);
+    $prefs.setValueForKey(method, KEY_METHOD);
+
+    console.log("[比亚迪签到] 已抓取签到请求样本: " + url);
+    $notify("比亚迪签到", "✅ 签到请求抓取成功", "样本已保存，之后将每天自动签到。");
+  } catch (e) {
+    console.log("[比亚迪签到] 抓取失败: " + e);
+  }
+  $done({});
+}
+
+// ---------- 签到模式（定时任务触发） ----------
+function sign() {
+  const url = $prefs.valueForKey(KEY_URL);
+  if (!url) {
+    $notify("比亚迪签到", "❌ 还没有签到样本", "请先开启 MitM 和重写，在比亚迪 APP 里手动签到一次。");
+    $done();
+    return;
+  }
+
+  let headers = {};
+  try {
+    headers = JSON.parse($prefs.valueForKey(KEY_HEADERS) || "{}");
+  } catch (e) {}
+  // 去掉可能导致重放失败的长度头，交给 QX 自行计算
+  delete headers["Content-Length"];
+  delete headers["content-length"];
+
+  const options = {
+    url: url,
+    method: $prefs.valueForKey(KEY_METHOD) || "POST",
+    headers: headers,
+    body: $prefs.valueForKey(KEY_BODY) || "",
+  };
+
+  $task.fetch(options).then(
+    (response) => {
+      const body = response.body || "";
+      console.log("[比亚迪签到] 响应状态: " + response.statusCode);
+      console.log("[比亚迪签到] 响应内容: " + body.slice(0, 500));
+
+      let msg = "";
+      let ok = false;
+      try {
+        const json = JSON.parse(body);
+        const code = json.code !== undefined ? json.code : json.status;
+        msg = json.message || json.msg || json.data || "";
+        if (typeof msg !== "string") msg = JSON.stringify(msg);
+        ok =
+          code === 0 ||
+          code === 200 ||
+          code === "0" ||
+          code === "200" ||
+          json.success === true ||
+          /已签到|已经签到|重复签到/.test(body);
+        if (/已签到|已经签到|重复签到/.test(body)) {
+          ok = true;
+          if (!msg) msg = "今日已签到";
+        }
+      } catch (e) {
+        // 非 JSON 响应：按状态码和关键字粗略判断
+        ok = response.statusCode === 200;
+        msg = body.slice(0, 100);
+      }
+
+      if (ok) {
+        $notify("比亚迪签到", "✅ 签到成功", msg || "今日签到完成。");
+      } else {
+        $notify(
+          "比亚迪签到",
+          "⚠️ 签到可能失败",
+          (msg || "服务器未返回成功状态") +
+            "\n若持续失败，请在 APP 里重新手动签到一次刷新样本。"
+        );
+      }
+      $done();
+    },
+    (reason) => {
+      console.log("[比亚迪签到] 请求失败: " + JSON.stringify(reason));
+      $notify("比亚迪签到", "❌ 签到请求失败", "网络或登录态异常，请检查 QX 运行状态，或在 APP 里重新手动签到刷新样本。");
+      $done();
+    }
+  );
+}
+
+/**
+ * ============ QX 配置示例（复制到你的配置文件） ============
+ *
+ * [rewrite_local]
+ * # 把 example.byd.domain 换成抓包看到的真实签到域名，
+ * # 路径特征按需调整（默认匹配含 sign/checkin/qiandao 的请求）
+ * ^https:\/\/example\.byd\.domain\/.*(sign|checkin|qiandao).* url script-request-body byd_sign.js
+ *
+ * [task_local]
+ * # 每天 08:05 自动签到
+ * 5 8 * * * byd_sign.js, tag=比亚迪签到, enabled=true
+ *
+ * [mitm]
+ * hostname = example.byd.domain
+ *
+ * 说明：
+ * - script-request-body 会把请求体一并交给脚本保存；
+ *   若该接口是 GET 请求或抓不到样本，可改用 script-request-header。
+ * - 若脚本以远程链接形式引用，把上面两处 byd_sign.js
+ *   换成脚本的 raw 链接即可。
+ */
