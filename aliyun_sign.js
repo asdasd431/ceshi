@@ -1,5 +1,5 @@
 /**
- * 阿里云社区 每日任务 —— Quantumult X 脚本 v9（按旧版 AliYunRegister.js 逻辑 1:1 移植）
+ * 阿里云社区 每日任务 —— Quantumult X 脚本 v10（按旧版 AliYunRegister.js 逻辑 1:1 移植）
  * ================================================================
  * 移植要点（均来自对旧脚本源码的逐行拆解，2026-12-02）：
  *   - 签到：每组只取“启用窗口内最后一个任务”的动作，POST /task/actionLog，
@@ -360,9 +360,15 @@ async function doScene(cookie, log) {
   const ADC = "https://developer.aliyun.com/adc/api/";
   const adcGet = (path, params) => api(cookie, "GET", ADC + path, { params, headers: { Referer: "https://developer.aliyun.com/adc/labs/" } });
   for (let attempt = 0; attempt < 5; attempt++) {
-    const listRes = await adcGet("getSceneList", { tags: encodeURIComponent(","), difficulty: "", orderBy: "useCountTotal", pageNum: randInt(1, 26), pageSize: 21 });
+    // 第一次先查第 1 页拿到总数，避免随机页码全落在空页上
+    const pageNum = attempt === 0 ? 1 : randInt(1, 26);
+    const listRes = await adcGet("getSceneList", { tags: encodeURIComponent(","), difficulty: "", orderBy: "useCountTotal", pageNum, pageSize: 21 });
     const list = (listRes && listRes.data && listRes.data.list) || [];
-    if (!list.length) { log(`🧪 场景任务: 无可用场景，回执: ${JSON.stringify(listRes).slice(0, 150)}`); return; }
+    if (attempt === 0) {
+      const pi = (listRes && listRes.data && listRes.data.pageInfo) || {};
+      log(`🧪 场景列表: 第1页 ${list.length} 条，pageInfo: ${JSON.stringify(pi).slice(0, 150)}`);
+    }
+    if (!list.length) continue;
     const sceneId = pick(list).id;
     const detail = await adcGet("getSceneDetailPageInfoById", { id: sceneId });
     const vo = detail && detail.data && detail.data.developerAdcExperienceStatusVO;
@@ -560,7 +566,9 @@ async function runAccount(acct, idx, seenUcc, summary) {
     const collect = await api(cookie, "GET", "/score/pending/receiveAllPendingScore", { params: { appCode: "developer" } });
     log(`💰 收分: 待收 ${pending}，收取结果 ${(collect && (collect.message || "已提交")) || "?"}`);
     try {
-      const favors = await getFavors(cookie);
+      const favorsRes = await api(cookie, "GET", "/my/subscribe/listUserFavor", { params: { pageNum: 1, pageSize: 10, type: 1 } });
+      const favors = (favorsRes && favorsRes.data && favorsRes.data.list) || [];
+      log(`↩️ 收藏列表: ${favors.length} 篇，回执: ${JSON.stringify(favorsRes).slice(0, 150)}`);
       for (const item of favors) {
         if (!item.objectId) continue;
         await likeOrNotLike(cookie, item.objectId, "aliyun-public-like", 1);
