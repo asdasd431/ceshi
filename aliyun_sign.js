@@ -58,7 +58,7 @@ function captureCookie() {
     const headers = $request.headers || {};
     const cookie = headers["Cookie"] || headers["cookie"] || "";
     if (cookie && /cna=|c_csrf=|login_aliyunid=/.test(cookie)) {
-      const uidOf = (c) => (String(c).match(/login_aliyunid=(\d+)/) || [])[1] || null;
+      const uidOf = (c) => (String(c).match(/login_aliyunid=([^;]+)/) || [])[1] || null;
       const old = $prefs.valueForKey(CK_KEY) || "";
       const list = old.split("@").map((s) => s.trim()).filter(Boolean);
       const uid = uidOf(cookie);
@@ -133,6 +133,7 @@ async function runAccount(cookie, idx) {
     return logs;
   }
   log(`账号${idx}: ✅ 登录校验通过`);
+  log(`账号${idx} 用户数据: ${JSON.stringify(user.data || {}).slice(0, 200)}`);
 
   let gained = 0;
 
@@ -142,6 +143,9 @@ async function runAccount(cookie, idx) {
       cookie, "GET", `/sign/getUserSpaceSignInDetail?excode=${encodeURIComponent(code)}`
     );
     const taskGroupId = detail && detail.data && detail.data.taskGroupId;
+    if (detail && detail.data) {
+      log(`  [${code || "我的社区"}] 签到详情: ${JSON.stringify(detail.data).slice(0, 400)}`);
+    }
     if (!taskGroupId) continue; // 该社区无签到任务，跳过
 
     const group = await fetchJSON(cookie, "GET", `/task/getTaskGroup?groupId=${taskGroupId}`);
@@ -158,8 +162,12 @@ async function runAccount(cookie, idx) {
         }
       } catch (e) {}
       if (!action) continue;
-      // 诊断日志：打出任务的真实字段与提交内容，便于对准接口（任务名/状态/动作）
-      log(`  [${code || "我的社区"}] 任务字段: ${JSON.stringify(task).slice(0, 300)}`);
+      // 不在活动期内的任务必然失败（未开始/已过期），跳过不提交
+      const now = Date.now();
+      if ((task.gmtStart && now < task.gmtStart) || (task.gmtEnd && now > task.gmtEnd)) {
+        log(`  [${code || "我的社区"}] ${task.name || task.taskName || "任务"}: 不在活动期内，跳过`);
+        continue;
+      }
       log(`  [${code || "我的社区"}] 提交动作: ${JSON.stringify(action).slice(0, 200)}`);
       const res = await fetchJSON(cookie, "POST", "/task/actionLog", action);
       if (res) log(`  [${code || "我的社区"}] ${task.taskName || task.name || "签到任务"}: ${JSON.stringify(res).slice(0, 200)}`);
@@ -197,10 +205,11 @@ async function main() {
     return;
   }
   // 按 login_aliyunid 去重：同一账号被抓到多次（Cookie 略有变化）只跑一次
-  const uidOf = (c) => (String(c).match(/login_aliyunid=(\d+)/) || [])[1] || c;
+  const uidOf = (c) => (String(c).match(/login_aliyunid=([^;]+)/) || [])[1] || c;
   const seen = new Set();
   const cookies = raw.split("@").map((s) => s.trim()).filter(Boolean)
     .filter((c) => { const u = uidOf(c); if (seen.has(u)) return false; seen.add(u); return true; });
+  console.log(`[阿里云社区] 存储条目 ${raw.split("@").filter(Boolean).length} 个，去重后账号 ${cookies.length} 个，指纹: ${cookies.map((c) => String(uidOf(c)).slice(0, 6)).join(",")}`);
   const all = [];
   for (let i = 0; i < cookies.length; i++) {
     const logs = await runAccount(cookies[i], i + 1);
