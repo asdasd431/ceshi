@@ -1,5 +1,5 @@
 /**
- * 阿里云社区 每日任务 —— Quantumult X 脚本 v6（按旧版 AliYunRegister.js 逻辑 1:1 移植）
+ * 阿里云社区 每日任务 —— Quantumult X 脚本 v7（按旧版 AliYunRegister.js 逻辑 1:1 移植）
  * ================================================================
  * 移植要点（均来自对旧脚本源码的逐行拆解，2026-12-02）：
  *   - 签到：每组只取“启用窗口内最后一个任务”的动作，POST /task/actionLog，
@@ -39,6 +39,7 @@ const TASK_GROUPS = [
   ["luoshen", "飞天洛神云网络"], ["database", "数据库"], ["polardb", "PolarDB开源"],
   ["bigdata", "大数据与机器学习"], ["modelscope", "ModelScope模型即服务"],
   ["dns", "域名解析DNS"], ["devops", "云效DevOps"], ["modelstudio", "百炼大模型"],
+  ["developer-ecology", "开发者生态"],
 ];
 
 const isCapture = typeof $request !== "undefined";
@@ -191,6 +192,15 @@ async function getTaskGroupId(cookie, code) {
   const res = await api(cookie, "GET", "/sign/getUserSpaceSignInDetail", { params: { excode: code } });
   return (res && res.data && res.data.taskGroupId) || null;
 }
+async function getSignDetail(cookie, code) {
+  const res = await api(cookie, "GET", "/sign/getUserSpaceSignInDetail", { params: { excode: code } });
+  return (res && res.data) || null;
+}
+function todaySignStatus(detail) {
+  if (!detail || !Array.isArray(detail.signInList)) return null;
+  const t = detail.signInList.find((x) => x.today);
+  return t ? t.status : null;
+}
 // 旧脚本 getTasks：只取启用窗口内“最后一个”任务的动作；窗口字段优先 gmtEnable*，兼容 gmt*
 async function getSignAction(cookie, taskGroupId) {
   const res = await api(cookie, "GET", "/task/getTaskGroup", { params: { groupId: taskGroupId } });
@@ -286,13 +296,22 @@ async function getAskAnswerId(cookie, ask) {
 }
 
 // ---------------- 互动任务（不走 actionLog，后端自动记账） ----------------
+// UCC 接口返回 JSONP；解析后按 success/code 判断是否真的被服务器确认
+function uccOk(obj) {
+  if (!obj) return null; // 无法解析 → 未确认
+  if (obj.success === true) return true;
+  if (obj.success === false) return false;
+  if (obj.code !== undefined) return String(obj.code) === "200" || String(obj.code) === "0";
+  return true;
+}
 async function likeOrNotLike(cookie, objectId, actionCode, status) {
   const token = await getUccCsrfToken(cookie);
   const url = "https://ucc.aliyun.com/uccPagingComponent/likeOrNotLike?" + queryStr({
     bizCategory: "yq-article", actionCode, objectId, status,
     uccCsrfToken: token, callback: getCallback(),
   });
-  await fetchRaw({ url, method: "GET", headers: { Cookie: cookie, "User-Agent": UA_PC } });
+  const resp = await fetchRaw({ url, method: "GET", headers: { Cookie: cookie, "User-Agent": UA_PC } });
+  return resp ? uccOk(parseJSONP(resp.body)) : null;
 }
 async function addComment(cookie, articleId) {
   const token = await getUccCsrfToken(cookie);
@@ -302,8 +321,10 @@ async function addComment(cookie, articleId) {
     sourceAppCode: "developer-ecology", sourceBizCategory: "developer-ecology-group",
     uccCsrfToken: token, callback: getCallback(),
   });
-  await fetchRaw({ url, method: "GET", headers: { Cookie: cookie, "User-Agent": UA_PC } });
+  const resp = await fetchRaw({ url, method: "GET", headers: { Cookie: cookie, "User-Agent": UA_PC } });
+  return resp ? uccOk(parseJSONP(resp.body)) : null;
 }
+const okMark = (v) => (v === true ? "已确认" : v === false ? "被拒绝" : "已发送未确认");
 async function voteAnswer(cookie, askId, answerId, log) {
   const { token, cookie: sessionCookie } = await getCsrfToken(cookie, askId, "ask");
   const res = await api(sessionCookie, "POST", "/my/ask/voteAnswer", {
@@ -386,10 +407,17 @@ async function runAccount(acct, idx, seenUcc, summary) {
   if (hour < controlTime) {
     // ===== 上午：做任务 =====
     for (const [code, name] of TASK_GROUPS) {
-      const gid = await getTaskGroupId(cookie, code);
+      const detail = await getSignDetail(cookie, code);
+      const gid = detail && detail.taskGroupId;
       if (!gid) continue;
+      const statusBefore = todaySignStatus(detail);
       const action = await getSignAction(cookie, gid);
       await signin(cookie, action, name, log);
+      // 复核：重新拉签到详情，看今日状态是否变化（服务器侧的真实记录）
+      const statusAfter = todaySignStatus(await getSignDetail(cookie, code));
+      if (statusBefore !== null || statusAfter !== null) {
+        log(`🔎 ${name} 签到复核: 今日状态 ${statusBefore} → ${statusAfter}${statusBefore !== statusAfter ? "（已变化，服务器已记录）" : ""}`);
+      }
       gained += await assessAndReceive(cookie, gid, name, log);
       await randDelay();
     }
@@ -399,32 +427,36 @@ async function runAccount(acct, idx, seenUcc, summary) {
       if (ebookId) await addBookComment(cookie, ebookId, log);
     } catch (e) { log("📖 电子书评价: 异常跳过"); }
     await randDelay();
-    // 文章/问答互动 ×5 轮
+    // 文章/问答互动 ×5 轮（点赞/收藏/评论/分享均校验服务器返回）
     for (let i = 0; i < 5; i++) {
       try {
         const articleId = await getArticleId(cookie);
         if (articleId) {
-          await likeOrNotLike(cookie, articleId, "aliyun-public-like", 0);
-          await likeOrNotLike(cookie, articleId, "aliyun-public-favorite", 0);
-          log(`👍 第${i + 1}轮: 文章点赞+收藏完成`);
+          const likeOk = await likeOrNotLike(cookie, articleId, "aliyun-public-like", 0);
+          const favOk = await likeOrNotLike(cookie, articleId, "aliyun-public-favorite", 0);
+          log(`👍 第${i + 1}轮: 点赞(${okMark(likeOk)}) 收藏(${okMark(favOk)})`);
           if (i === 0) {
-            await addComment(cookie, articleId);
-            await likeOrNotLike(cookie, articleId, "aliyun-public-share", 0);
-            log("💬 第一轮: 文章评论+分享完成");
+            const cOk = await addComment(cookie, articleId);
+            const sOk = await likeOrNotLike(cookie, articleId, "aliyun-public-share", 0);
+            log(`💬 第一轮: 评论(${okMark(cOk)}) 分享(${okMark(sOk)})`);
           }
         }
-        const ask = await getAsk(cookie);
-        if (ask) {
+        // 投票：抽到的问答没有可投票回答时，换一个再试，最多 3 次
+        let voted = false;
+        for (let attempt = 0; attempt < 3 && !voted; attempt++) {
+          const ask = await getAsk(cookie);
+          if (!ask) break;
           const answerId = await getAskAnswerId(cookie, ask);
-          if (answerId) await voteAnswer(cookie, ask.id, answerId, (s) => log(`第${i + 1}轮 ${s}`));
-          else log(`🗳 第${i + 1}轮: 问答无可投票回答，跳过`);
-        } else if (i === 0) {
-          log("🗳 问答列表未提取到目标，跳过投票");
+          if (answerId) {
+            await voteAnswer(cookie, ask.id, answerId, (s) => log(`第${i + 1}轮 ${s}`));
+            voted = true;
+          }
         }
+        if (!voted) log(`🗳 第${i + 1}轮: 问答无可投票回答，跳过`);
       } catch (e) { log(`第${i + 1}轮互动: 异常跳过`); }
       await randDelay();
     }
-    if (String(getPref("aliyunWeb_scene", "false")) === "true") { try { await doScene(cookie, log); } catch (e) {} }
+    if (String(getPref("aliyunWeb_scene", "true")) === "true") { try { await doScene(cookie, log); } catch (e) {} }
     if (String(getPref("aliyunWeb_video", "false")) === "true") log("🎬 视频任务: 旧脚本实现未完全还原，暂不执行");
   } else {
     // ===== 下午：领奖 + 收分 + 撤销互动 =====
@@ -447,7 +479,7 @@ async function runAccount(acct, idx, seenUcc, summary) {
       }
       if (favors.length) log(`↩️ 已撤销 ${favors.length} 篇文章的点赞/收藏，明日可重新计数`);
     } catch (e) { log("↩️ 撤销互动: 异常跳过"); }
-    if (String(getPref("aliyunWeb_scene", "false")) === "true") { try { await doScene(cookie, log); } catch (e) {} }
+    if (String(getPref("aliyunWeb_scene", "true")) === "true") { try { await doScene(cookie, log); } catch (e) {} }
   }
 
   const endRes = await api(cookie, "GET", "/my/score/getUserScore", { params: { appCode: "developer" } });
