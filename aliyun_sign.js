@@ -1,5 +1,5 @@
 /**
- * 阿里云社区 每日任务 —— Quantumult X 脚本 v7（按旧版 AliYunRegister.js 逻辑 1:1 移植）
+ * 阿里云社区 每日任务 —— Quantumult X 脚本 v8（按旧版 AliYunRegister.js 逻辑 1:1 移植）
  * ================================================================
  * 移植要点（均来自对旧脚本源码的逐行拆解，2026-12-02）：
  *   - 签到：每组只取“启用窗口内最后一个任务”的动作，POST /task/actionLog，
@@ -16,7 +16,7 @@
  *   - 账号按 uccId 去重；Cookie 存储为 JSON 数组，抓包按 cna 替换同账号旧 Cookie，
  *     不再用 @ 切分（真实 Cookie 里可能含 @ 字符，会被切成两半）；
  *   - 无远程模块依赖，不会因下载 Cheerio 失败整轮崩溃。
- * 未移植：视频任务（旧脚本 sessionId 的本地 MD5 拼接未完全还原，开关保留但不执行）。
+ * 视频任务已移植：sessionId = md5(cna + 视频id + 时间戳)，算法经逆向+执行对照确认（2026-12-02）。
  *
  * QX 配置（已包含在任务仓库 gallery.json 中，无需手动添加）：
  *   [rewrite_local] getUser → script-request-header 本脚本（抓 Cookie）
@@ -375,6 +375,94 @@ async function doScene(cookie, log) {
   log("🧪 场景任务: 多次尝试未找到可做场景，跳过");
 }
 
+// ---------------- 视频任务（旧脚本 playVideo 移植，sessionId 算法已逆向确认） ----------------
+// sessionId = md5( cna值 + 视频id + Date.now() )，标准 MD5 小写十六进制，无分隔符无盐
+function md5hex(input) {
+  function rl(n, c) { return (n << c) | (n >>> (32 - c)); }
+  function add(x, y) { const l = (x & 0xffff) + (y & 0xffff); const m = (x >> 16) + (y >> 16) + (l >> 16); return (m << 16) | (l & 0xffff); }
+  function F(x, y, z) { return (x & y) | (~x & z); }
+  function G(x, y, z) { return (x & z) | (y & ~z); }
+  function H(x, y, z) { return x ^ y ^ z; }
+  function I(x, y, z) { return y ^ (x | ~z); }
+  const str = unescape(encodeURIComponent(String(input)));
+  const n = str.length;
+  const words = [];
+  for (let i = 0; i < n; i++) words[i >> 2] = (words[i >> 2] || 0) | (str.charCodeAt(i) << ((i % 4) * 8));
+  words[n >> 2] = (words[n >> 2] || 0) | (0x80 << ((n % 4) * 8));
+  const totalWords = (((n + 8) >> 6) + 1) * 16;
+  for (let i = (n >> 2) + 1; i < totalWords; i++) if (words[i] === undefined) words[i] = 0;
+  words[totalWords - 2] = n * 8;
+  words[totalWords - 1] = 0;
+  let a = 0x67452301, b = 0xefcdab89, c = 0x98badcfe, d = 0x10325476;
+  const S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+  const K = [];
+  for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296);
+  for (let blk = 0; blk < totalWords; blk += 16) {
+    let A = a, B = b, C = c, D = d;
+    for (let i = 0; i < 64; i++) {
+      let f, g;
+      if (i < 16) { f = F(B, C, D); g = i; }
+      else if (i < 32) { f = G(B, C, D); g = (5 * i + 1) % 16; }
+      else if (i < 48) { f = H(B, C, D); g = (3 * i + 5) % 16; }
+      else { f = I(B, C, D); g = (7 * i) % 16; }
+      const tmp = D; D = C; C = B;
+      B = add(B, rl(add(add(A, f), add(words[blk + g] || 0, K[i])), S[i]));
+      A = tmp;
+    }
+    a = add(a, A); b = add(b, B); c = add(c, C); d = add(d, D);
+  }
+  const hex = "0123456789abcdef";
+  let out = "";
+  for (const w of [a, b, c, d]) for (let i = 0; i < 4; i++) { const byte = (w >> (i * 8)) & 0xff; out += hex[(byte >> 4) & 0xf] + hex[byte & 0xf]; }
+  return out;
+}
+function getCookieField(cookie, name) {
+  const parts = String(cookie).split(";");
+  for (let i = 0; i < parts.length; i++) {
+    const kv = parts[i].split("=");
+    if (kv[0].trim() == name) return kv[1]; // 与原函数一致：值不 trim、在第二个 = 处截断
+  }
+  return null;
+}
+function getSessionId(cookie, videoId) {
+  const cna = getCookieField(cookie, "cna") || "";
+  return md5hex(cna + videoId + Date.now());
+}
+function getJsonP(text) {
+  return JSON.parse(String(text).replace(/.*\(/, "").replace(/\)/, ""));
+}
+async function uccLiveGet(cookie, id, path, extra) {
+  const ts = Date.now();
+  const params = Object.assign({ _: ts, callback: getCallback(ts), version: "1.1.23", id }, extra || {});
+  const resp = await fetchRaw({
+    url: `https://ucc.aliyun.com/api/ucc/live/open/${path}?` + queryStr(params),
+    method: "GET",
+    headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36", Cookie: cookie, Referer: `https://developer.aliyun.com/live/${id}` },
+  });
+  return resp ? String(resp.body || "") : "";
+}
+async function playVideo(cookie, log, videoId) {
+  const id = videoId || "253842"; // 旧脚本写死的视频 id
+  const sessionId = getSessionId(cookie, id);
+  let detail = null;
+  try { detail = getJsonP(await uccLiveGet(cookie, id, "detail")); } catch (e) {}
+  const live = (detail && detail.data && detail.data.live) || {};
+  const videoTime = Number(live.duration) || 0;
+  if (!videoTime) { log(`🎬 视频任务: 视频 ${id} 取不到时长（可能已下线），跳过`); return; }
+  log(`🎬 视频任务: 《${live.name || id}》时长 ${videoTime} 秒，开始模拟观看`);
+  await uccLiveGet(cookie, id, "view", { sessionId });
+  await uccLiveGet(cookie, id, "play", { sessionId });
+  // 弹幕心跳：每 3 秒推进 3 秒（与原脚本一致的实时节奏）；安全上限 600 轮（约 30 分钟）
+  let rounds = 0;
+  for (let seek = 3; seek < videoTime && rounds < 600; seek += 3, rounds++) {
+    try { getJsonP(await uccLiveGet(cookie, id, "danmu", { seek })); } catch (e) {}
+    await sleep(3);
+    if (seek === 60) await uccLiveGet(cookie, id, "online", { sessionId });
+    if (seek % 300 === 0) log(`🎬 视频任务: 已观看 ${seek} 秒`);
+  }
+  log(`🎬 视频任务: 观看完成（推进到 ${Math.min(videoTime, 3 + rounds * 3)} 秒）`);
+}
+
 // ---------------- 每账号主流程 ----------------
 async function runAccount(acct, idx, seenUcc, summary) {
   const cookie = acct.token;
@@ -457,7 +545,7 @@ async function runAccount(acct, idx, seenUcc, summary) {
       await randDelay();
     }
     if (String(getPref("aliyunWeb_scene", "true")) === "true") { try { await doScene(cookie, log); } catch (e) {} }
-    if (String(getPref("aliyunWeb_video", "false")) === "true") log("🎬 视频任务: 旧脚本实现未完全还原，暂不执行");
+    if (String(getPref("aliyunWeb_video", "true")) === "true") { try { await playVideo(cookie, log); } catch (e) { log("🎬 视频任务: 异常跳过"); } }
   } else {
     // ===== 下午：领奖 + 收分 + 撤销互动 =====
     for (const [code, name] of TASK_GROUPS) {
