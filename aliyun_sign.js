@@ -1,5 +1,5 @@
 /**
- * 阿里云社区 每日任务 —— Quantumult X 脚本 v4（按旧版 AliYunRegister.js 逻辑 1:1 移植）
+ * 阿里云社区 每日任务 —— Quantumult X 脚本 v5（按旧版 AliYunRegister.js 逻辑 1:1 移植）
  * ================================================================
  * 移植要点（均来自对旧脚本源码的逐行拆解，2026-12-02）：
  *   - 签到：每组只取“启用窗口内最后一个任务”的动作，POST /task/actionLog，
@@ -128,18 +128,23 @@ function captureCookie() {
       const cnaOf = (c) => (String(c).match(/cna=([^;]+)/) || [])[1] || null;
       const list = loadAccounts();
       const cna = cnaOf(cookie);
-      const idx = cna ? list.findIndex((a) => cnaOf(a.token) === cna) : list.findIndex((a) => a.token === cookie);
+      // 旧格式残留（整串里带 @ 的损坏存储）或同设备 cna 命中 → 直接整条替换
+      let idx = cna ? list.findIndex((a) => cnaOf(a.token) === cna) : -1;
+      if (idx < 0) idx = list.findIndex((a) => a.token.includes("@"));
       if (idx >= 0) {
-        if (list[idx].token !== cookie) {
-          list[idx].token = cookie;
-          saveAccounts(list);
-          $notify("阿里云社区", "✅ Cookie 已更新", "同一账号，旧 Cookie 已替换。");
-        }
+        const changed = list[idx].token !== cookie;
+        list[idx].token = cookie;
+        saveAccounts(list);
+        // 无论是否变化都通知，让用户能确认抓取规则确实在触发
+        $notify("阿里云社区", changed ? "✅ Cookie 已更新" : "✅ Cookie 已抓到（与已存相同）",
+          changed ? "旧 Cookie 已替换，可运行每日任务脚本。" : "存储中的就是这份 Cookie。");
       } else {
         list.push({ token: cookie, name: "" });
         saveAccounts(list);
         $notify("阿里云社区", "✅ Cookie 抓取成功", "已保存，可运行每日任务脚本。");
       }
+    } else {
+      console.log("[阿里云社区] 抓取触发但请求里没有有效 Cookie 字段");
     }
   } catch (e) {
     console.log("[阿里云社区] 抓 Cookie 失败: " + e);
@@ -338,6 +343,7 @@ async function runAccount(acct, idx, seenUcc, summary) {
   const user = await api(cookie, "GET", "/my/user/getUser");
   if (!user || !(user.data || user.success)) {
     log(`账号${idx}: ❌ Cookie 无效或已过期，请在 APP 积分商城重新打开一次抓取`);
+    log(`账号${idx} 校验返回: ${JSON.stringify(user).slice(0, 150)}`);
     return logs;
   }
   const uccId = user.data && user.data.uccId;
@@ -430,8 +436,27 @@ async function runAccount(acct, idx, seenUcc, summary) {
   return logs;
 }
 
+// 自愈：旧版本曾把多次抓取用 @ 拼在一起，整串当 Cookie 会校验失败。
+// 若存的是这种拼接串，逐段试哪一段能通过校验，留下能用的并改写为干净存储。
+async function healLegacyStore(accounts) {
+  if (accounts.length !== 1 || !accounts[0].token.includes("@")) return accounts;
+  const whole = accounts[0].token;
+  const candidates = [whole, ...whole.split("@").map((s) => s.trim()).filter(Boolean)];
+  for (const cand of candidates) {
+    const u = await api(cand, "GET", "/my/user/getUser");
+    if (u && (u.data || u.success)) {
+      if (cand !== whole) console.log("[阿里云社区] 已自动修复被拼坏的 Cookie 存储");
+      const fixed = [{ token: cand, name: "" }];
+      saveAccounts(fixed);
+      return fixed;
+    }
+  }
+  return accounts; // 都不通过，按原样走正常流程（会提示过期，需重新抓取）
+}
+
 async function main() {
-  const accounts = loadAccounts();
+  let accounts = loadAccounts();
+  accounts = await healLegacyStore(accounts);
   if (!accounts.length) {
     $notify("阿里云社区", "❌ 没有 Cookie", "请先开 MitM，在阿里云 APP「首页→积分商城」打开一次自动抓取。");
     $done();
