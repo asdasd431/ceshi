@@ -1,5 +1,5 @@
 /**
- * 阿里云社区 每日任务 —— Quantumult X 脚本 v5（按旧版 AliYunRegister.js 逻辑 1:1 移植）
+ * 阿里云社区 每日任务 —— Quantumult X 脚本 v6（按旧版 AliYunRegister.js 逻辑 1:1 移植）
  * ================================================================
  * 移植要点（均来自对旧脚本源码的逐行拆解，2026-12-02）：
  *   - 签到：每组只取“启用窗口内最后一个任务”的动作，POST /task/actionLog，
@@ -153,13 +153,30 @@ function captureCookie() {
 }
 
 // ---------------- CSRF（三套，互不通用） ----------------
+// 取 csrf token；同时带回该响应 Set-Cookie 的会话 Cookie——
+// token 与取 token 时的会话绑定，后续 POST 必须带上这份会话 Cookie，否则报 session not found
+function mergeCookies(base, setCookieRaw) {
+  if (!setCookieRaw) return base;
+  const jar = {};
+  String(base).split(";").forEach((p) => { const i = p.indexOf("="); if (i > 0) jar[p.slice(0, i).trim()] = p.slice(i + 1).trim(); });
+  const rawList = Array.isArray(setCookieRaw) ? setCookieRaw : String(setCookieRaw).split(/,(?=[^;,]+?=)/);
+  for (const sc of rawList) {
+    const first = String(sc).split(";")[0];
+    const i = first.indexOf("=");
+    if (i > 0) jar[first.slice(0, i).trim()] = first.slice(i + 1).trim();
+  }
+  return Object.keys(jar).map((k) => `${k}=${jar[k]}`).join("; ");
+}
 async function getCsrfToken(cookie, objectId, type) {
   const resp = await fetchRaw({
     url: "https://developer.aliyun.com/csrfToken", method: "GET",
     headers: { Cookie: cookie, "User-Agent": UA_APP, Referer: `https://developer.aliyun.com/${type}/${objectId}` },
   });
-  if (!resp) return "";
-  try { return JSON.parse(resp.body || "{}").token || ""; } catch (e) { return ""; }
+  if (!resp) return { token: "", cookie };
+  let token = "";
+  try { token = JSON.parse(resp.body || "{}").token || ""; } catch (e) {}
+  const sc = resp.headers && (resp.headers["Set-Cookie"] || resp.headers["set-cookie"]);
+  return { token, cookie: mergeCookies(cookie, sc) };
 }
 async function getUccCsrfToken(cookie) {
   const url = "https://ucc.aliyun.com/uccPagingComponent/getUser?" +
@@ -249,15 +266,17 @@ async function getEbookId(cookie) {
 async function getAsk(cookie) {
   const html = await fetchText(cookie, `https://developer.aliyun.com/ask?pageNum=${randInt(1, 31)}`);
   const s = String(html || "");
-  const asks = [];
+  const withAns = [], unknown = [];
   for (const chunk of s.split("askProduct-item")) {
     const idM = chunk.match(/data-id="(\d+)"/);
     if (!idM) continue;
-    const ansM = chunk.match(/askProduct-item-info-answer[\s\S]{0,200}?(\d+)/);
-    const answer = ansM ? parseInt(ansM[1], 10) : 0;
-    if (answer > 0) asks.push({ id: idM[1], answer });
+    const ansM = chunk.match(/askProduct-item-info-answer[\s\S]{0,300}?(\d+)/) || chunk.match(/(\d+)\s*(?:个回答|回答)/);
+    const answer = ansM ? parseInt(ansM[1], 10) : -1;
+    if (answer > 0) withAns.push({ id: idM[1], answer });
+    else if (answer < 0) unknown.push({ id: idM[1], answer });
   }
-  return asks.length ? pick(asks) : null;
+  const pool = withAns.length ? withAns : unknown; // 回答数解析不到时也试，详情页会验证有没有回答
+  return pool.length ? pick(pool) : null;
 }
 async function getAskAnswerId(cookie, ask) {
   const html = await fetchText(cookie, `https://developer.aliyun.com/ask/${ask.id}`);
@@ -285,18 +304,19 @@ async function addComment(cookie, articleId) {
   });
   await fetchRaw({ url, method: "GET", headers: { Cookie: cookie, "User-Agent": UA_PC } });
 }
-async function voteAnswer(cookie, askId, answerId) {
-  const csrf = await getCsrfToken(cookie, askId, "ask");
-  const res = await api(cookie, "POST", "/my/ask/voteAnswer", {
-    params: { p_csrf: csrf }, body: { id: answerId, votes: 1 },
+async function voteAnswer(cookie, askId, answerId, log) {
+  const { token, cookie: sessionCookie } = await getCsrfToken(cookie, askId, "ask");
+  const res = await api(sessionCookie, "POST", "/my/ask/voteAnswer", {
+    params: { p_csrf: token }, body: { id: answerId, votes: 1 },
     headers: { "User-Agent": UA_APP, Referer: `https://developer.aliyun.com/ask/${askId}` },
   });
+  if (log) log(res && (String(res.code) === "200" || res.success) ? "🗳 问答投票: 成功" : `🗳 问答投票: ${(res && res.message) || "失败"}`);
   return res;
 }
 async function addBookComment(cookie, ebookId, log) {
-  const csrf = await getCsrfToken(cookie, ebookId, "ebook");
-  const res = await api(cookie, "POST", "/ebook/mark/add", {
-    params: { p_csrf: csrf }, body: { eBookId: ebookId, score: 10, content: "很棒的一本书" },
+  const { token, cookie: sessionCookie } = await getCsrfToken(cookie, ebookId, "ebook");
+  const res = await api(sessionCookie, "POST", "/ebook/mark/add", {
+    params: { p_csrf: token }, body: { eBookId: ebookId, score: 10, content: "很棒的一本书" },
     dataType: "json",
     headers: { "User-Agent": UA_APP, Referer: `https://developer.aliyun.com/ebook/${ebookId}` },
   });
@@ -396,7 +416,10 @@ async function runAccount(acct, idx, seenUcc, summary) {
         const ask = await getAsk(cookie);
         if (ask) {
           const answerId = await getAskAnswerId(cookie, ask);
-          if (answerId) { await voteAnswer(cookie, ask.id, answerId); log(`🗳 第${i + 1}轮: 问答投票完成`); }
+          if (answerId) await voteAnswer(cookie, ask.id, answerId, (s) => log(`第${i + 1}轮 ${s}`));
+          else log(`🗳 第${i + 1}轮: 问答无可投票回答，跳过`);
+        } else if (i === 0) {
+          log("🗳 问答列表未提取到目标，跳过投票");
         }
       } catch (e) { log(`第${i + 1}轮互动: 异常跳过`); }
       await randDelay();
