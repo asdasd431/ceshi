@@ -1,0 +1,14 @@
+{
+  "name": "Muse 签到合集",
+  "description": "比亚迪每日签到 + 阿里云社区每日任务。脚本托管在 GitHub，脚本更新自动生效；新增任务会出现在本仓库里，点添加即可。",
+  "task": [
+    {
+      "config": "5 8 * * * https://raw.githubusercontent.com/asdasd431/ceshi/main/byd_sign.js, tag=比亚迪签到, enabled=true",
+      "addons": "https://raw.githubusercontent.com/asdasd431/ceshi/main/byd.addons.snippet"
+    },
+    {
+      "config": "0 9,21 * * * https://raw.githubusercontent.com/asdasd431/ceshi/main/aliyun_sign.js, tag=阿里云社区, enabled=true",
+      "addons": "https://raw.githubusercontent.com/asdasd431/ceshi/main/aliyun.addons.snippet"
+    }
+  ]
+}
