@@ -1,5 +1,5 @@
 /**
- * 阿里云社区 每日任务 —— Quantumult X 脚本 v11（按旧版 AliYunRegister.js 逻辑 1:1 移植）
+ * 阿里云社区 每日任务 —— Quantumult X 脚本 v12（按旧版 AliYunRegister.js 逻辑 1:1 移植）
  * ================================================================
  * 移植要点（均来自对旧脚本源码的逐行拆解，2026-12-02）：
  *   - 签到：每组只取“启用窗口内最后一个任务”的动作，POST /task/actionLog，
@@ -359,18 +359,16 @@ async function doScene(cookie, log) {
   const c_csrf = csrfM ? csrfM[1] : "";
   const ADC = "https://developer.aliyun.com/adc/api/";
   const adcGet = (path, params) => api(cookie, "GET", ADC + path, { params, headers: { Referer: "https://developer.aliyun.com/adc/labs/" } });
-  // 先探测参数变体（带 tags / 不带 tags / 极简），哪种能返回非空目录就用哪种
+  // 实测结论（2026-12-02）：带 tags 参数会把目录过滤成 0，不带 tags 时有 110 个场景
   const variants = [
-    { tags: encodeURIComponent(","), difficulty: "", orderBy: "useCountTotal" },
     { difficulty: "", orderBy: "useCountTotal" },
     {},
+    { tags: encodeURIComponent(","), difficulty: "", orderBy: "useCountTotal" },
   ];
   let sceneParams = null;
   for (let v = 0; v < variants.length; v++) {
     const probe = await adcGet("getSceneList", Object.assign({}, variants[v], { pageNum: 1, pageSize: 21 }));
-    const total = probe && probe.data && probe.data.pageInfo ? probe.data.pageInfo.totalItems : "?";
     const n = ((probe && probe.data && probe.data.list) || []).length;
-    log(`🧪 场景探测${v + 1}: totalItems=${total}，本页 ${n} 条`);
     if (n > 0) { sceneParams = variants[v]; break; }
   }
   if (!sceneParams) { log("🧪 场景任务: 各种参数下目录都为空（场景可能已下线），跳过"); return; }
@@ -389,7 +387,12 @@ async function doScene(cookie, log) {
     const csrfHeaders = { H_csrf: c_csrf, "X-XSRF-TOKEN": c_csrf, "User-Agent": UA_APP };
     await api(cookie, "POST", ADC + "startSceneById", { params: { p_csrf: c_csrf }, body: { id: sceneId, resourceFrom }, headers: csrfHeaders });
     const close = await api(cookie, "POST", ADC + "closeSceneById", { params: { p_csrf: c_csrf }, body: { sceneId, forceClose: "true" }, headers: csrfHeaders });
-    log(`🧪 场景任务: 已完成一个场景 (${(close && close.message) || "已提交"})`);
+    if (close && close.success === true) {
+      log("🧪 场景任务: 已完成一个场景（服务器确认）");
+    } else {
+      const msg = (close && close.message) || "无回执";
+      log(`🧪 场景任务: 提交未确认 — ${msg}${/CSRF/i.test(msg) ? "（该账号 Cookie 里的 c_csrf 可能已失效，方便时重新抓一次这个号的 Cookie）" : ""}`);
+    }
     return;
   }
   log("🧪 场景任务: 多次尝试未找到可做场景，跳过");
@@ -575,18 +578,15 @@ async function runAccount(acct, idx, seenUcc, summary) {
     const collect = await api(cookie, "GET", "/score/pending/receiveAllPendingScore", { params: { appCode: "developer" } });
     log(`💰 收分: 待收 ${pending}，收取结果 ${(collect && (collect.message || "已提交")) || "?"}`);
     try {
-      // 诊断：type=1 与 type=2 各查一次，看收藏到底记在哪一边、列表字段叫什么
-      let favorsRes = await api(cookie, "GET", "/my/subscribe/listUserFavor", { params: { pageNum: 1, pageSize: 10, type: 1 } });
-      let favors = (favorsRes && favorsRes.data && favorsRes.data.list) || [];
-      const d1 = (favorsRes && favorsRes.data) || {};
-      log(`↩️ 收藏列表(type=1): ${favors.length} 篇，size=${d1.size}，total=${d1.total}，字段: ${Object.keys(d1).join("/")}`);
-      if (!favors.length) {
-        const res2 = await api(cookie, "GET", "/my/subscribe/listUserFavor", { params: { pageNum: 1, pageSize: 10, type: 2 } });
-        const list2 = (res2 && res2.data && res2.data.list) || [];
-        const d2 = (res2 && res2.data) || {};
-        log(`↩️ 收藏列表(type=2): ${list2.length} 篇，size=${d2.size}，total=${d2.total}`);
-        if (list2.length) { favorsRes = res2; favors = list2; }
+      // 实测结论（2026-12-02）：收藏记在 type=2 下（type=1 恒为 0）；两个 type 都查，合并去重后撤销
+      const favors = [];
+      const seenIds = new Set();
+      for (const t of [2, 1]) {
+        const r = await api(cookie, "GET", "/my/subscribe/listUserFavor", { params: { pageNum: 1, pageSize: 10, type: t } });
+        const l = (r && r.data && r.data.list) || [];
+        for (const it of l) { if (it.objectId && !seenIds.has(it.objectId)) { seenIds.add(it.objectId); favors.push(it); } }
       }
+      log(`↩️ 待撤销列表: ${favors.length} 篇`);
       for (const item of favors) {
         if (!item.objectId) continue;
         await likeOrNotLike(cookie, item.objectId, "aliyun-public-like", 1);
