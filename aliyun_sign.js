@@ -1,5 +1,5 @@
 /**
- * 阿里云社区 每日任务 —— Quantumult X 脚本 v12（按旧版 AliYunRegister.js 逻辑 1:1 移植）
+ * 阿里云社区 每日任务 —— Quantumult X 脚本 v13（按旧版 AliYunRegister.js 逻辑 1:1 移植）
  * ================================================================
  * 移植要点（均来自对旧脚本源码的逐行拆解，2026-12-02）：
  *   - 签到：每组只取“启用窗口内最后一个任务”的动作，POST /task/actionLog，
@@ -354,6 +354,37 @@ async function getFavors(cookie) {
 }
 
 // ---------------- 场景任务（可选，aliyunWeb_scene=true） ----------------
+// 把响应 Set-Cookie 合并进 Cookie 串（同名覆盖），返回合并后的串
+function mergeSetCookie(cookieStr, headers) {
+  if (!headers) return cookieStr;
+  let raw = headers["Set-Cookie"] || headers["set-cookie"] || headers["SET-COOKIE"];
+  if (!raw) return cookieStr;
+  const items = Array.isArray(raw) ? raw : String(raw).split(/,(?=\s*[A-Za-z0-9_\-]+=)/);
+  const map = new Map();
+  String(cookieStr).split(";").forEach((p) => {
+    const i = p.indexOf("=");
+    if (i > 0) map.set(p.slice(0, i).trim(), p.slice(i + 1));
+  });
+  for (const item of items) {
+    const pair = String(item).split(";")[0];
+    const i = pair.indexOf("=");
+    if (i > 0) map.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+  }
+  return [...map.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+}
+// 访问 ADC 页面换取新鲜的会话 Cookie 与 c_csrf（存量 c_csrf 的服务器会话过期后，
+// 靠重抓 APP 的 Cookie 没用——APP 发的一直是同一个旧值，必须由脚本自己刷新）
+async function refreshAdcSession(cookie) {
+  const resp = await fetchRaw({
+    url: "https://developer.aliyun.com/adc/labs/",
+    method: "GET",
+    headers: { Cookie: cookie, "User-Agent": UA_PC },
+  });
+  if (!resp) return { cookie, c_csrf: "" };
+  const merged = mergeSetCookie(cookie, resp.headers);
+  const m = merged.match(/c_csrf=([^;]*)/);
+  return { cookie: merged, c_csrf: m ? m[1] : "" };
+}
 async function doScene(cookie, log) {
   const csrfM = String(cookie).match(/c_csrf=([^;]*)/);
   const c_csrf = csrfM ? csrfM[1] : "";
@@ -372,7 +403,7 @@ async function doScene(cookie, log) {
     if (n > 0) { sceneParams = variants[v]; break; }
   }
   if (!sceneParams) { log("🧪 场景任务: 各种参数下目录都为空（场景可能已下线），跳过"); return; }
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < 8; attempt++) {
     const listRes = await adcGet("getSceneList", Object.assign({}, sceneParams, { pageNum: randInt(1, 10), pageSize: 21 }));
     const list = (listRes && listRes.data && listRes.data.list) || [];
     if (!list.length) continue;
@@ -384,14 +415,20 @@ async function doScene(cookie, log) {
     if (!start || !start.data) continue;
     const resourceFrom = String(start.data.resourceFrom || "").includes("1") ? "1" : "2";
     if (resourceFrom !== "2") continue;
-    const csrfHeaders = { H_csrf: c_csrf, "X-XSRF-TOKEN": c_csrf, "User-Agent": UA_APP };
-    await api(cookie, "POST", ADC + "startSceneById", { params: { p_csrf: c_csrf }, body: { id: sceneId, resourceFrom }, headers: csrfHeaders });
-    const close = await api(cookie, "POST", ADC + "closeSceneById", { params: { p_csrf: c_csrf }, body: { sceneId, forceClose: "true" }, headers: csrfHeaders });
+    // 提交前先刷新 ADC 会话，拿到与服务器会话绑定的新 c_csrf
+    const sess = await refreshAdcSession(cookie);
+    const useCookie = sess.cookie;
+    const useCsrf = sess.c_csrf || c_csrf;
+    if (sess.c_csrf && sess.c_csrf !== c_csrf) log("🧪 场景会话: 已刷新 c_csrf");
+    const csrfHeaders = { H_csrf: useCsrf, "X-XSRF-TOKEN": useCsrf, "User-Agent": UA_APP };
+    const startRes = await api(useCookie, "POST", ADC + "startSceneById", { params: { p_csrf: useCsrf }, body: { id: sceneId, resourceFrom }, headers: csrfHeaders });
+    const close = await api(useCookie, "POST", ADC + "closeSceneById", { params: { p_csrf: useCsrf }, body: { sceneId, forceClose: "true" }, headers: csrfHeaders });
     if (close && close.success === true) {
       log("🧪 场景任务: 已完成一个场景（服务器确认）");
     } else {
       const msg = (close && close.message) || "无回执";
-      log(`🧪 场景任务: 提交未确认 — ${msg}${/CSRF/i.test(msg) ? "（该账号 Cookie 里的 c_csrf 可能已失效，方便时重新抓一次这个号的 Cookie）" : ""}`);
+      const startMsg = startRes && startRes.message ? `，开始回执: ${startRes.message}` : "";
+      log(`🧪 场景任务: 提交未确认 — ${msg}${startMsg}`);
     }
     return;
   }
