@@ -1,77 +1,143 @@
 /**
- * 阿里云社区 每日任务（签到 + 领奖 + 收积分）—— Quantumult X 新版脚本
+ * 阿里云社区 每日任务 —— Quantumult X 脚本 v4（按旧版 AliYunRegister.js 逻辑 1:1 移植）
  * ================================================================
- * 由旧版 AliYunRegister.js（作者 Leiyiyan，2024-09）重写：
- *   - 接口全部从旧脚本的字符串表中提取核对，未凭空猜测；
- *   - 去掉混淆、去掉 Cheerio 远程模块依赖，纯 QX 原生实现；
- *   - 任务组、任务动作改为运行时从服务器实时拉取（getTaskGroup
- *     返回的 finishRule），服务器改任务不用再改脚本；
- *   - 旧版的“场景（adc）/直播视频（ucc live）”两块接口变动最频繁、
- *     且依赖 csrf 与页面状态，本版默认关闭，保留开关占位。
+ * 移植要点（均来自对旧脚本源码的逐行拆解，2026-12-02）：
+ *   - 签到：每组只取“启用窗口内最后一个任务”的动作，POST /task/actionLog，
+ *     body 为 form 编码 {actionCode, activityCode(=actionCode), objectId}；
+ *   - 互动任务不走 actionLog：直接调真实互动接口由后端自动记账 ——
+ *     UCC likeOrNotLike（点赞/收藏/分享/取消）、addComment（文章评论）、
+ *     voteAnswer（问答投票）、ebook/mark/add（电子书评价）；
+ *     目标 ID 靠正则爬 HTML 列表页（替代旧版远程下载的 Cheerio，不再依赖外链模块）；
+ *   - 时间分工（aliyunWeb_time，默认 12 点）：上午做任务，下午领奖 + 真正收分
+ *     （receiveAllPendingScore）+ 撤销上午的点赞/收藏，保证次日可重做；
+ *   - 三套 CSRF 各取各的：社区 p_csrf（/csrfToken）、UCC uccCsrfToken（现取）、
+ *     场景 c_csrf（从 Cookie 截取）。核心 developer/api 调用不带 csrf。
+ * 改进（相对旧脚本）：
+ *   - 账号按 uccId 去重；Cookie 存储为 JSON 数组，抓包按 cna 替换同账号旧 Cookie，
+ *     不再用 @ 切分（真实 Cookie 里可能含 @ 字符，会被切成两半）；
+ *   - 无远程模块依赖，不会因下载 Cheerio 失败整轮崩溃。
+ * 未移植：视频任务（旧脚本 sessionId 的本地 MD5 拼接未完全还原，开关保留但不执行）。
  *
- * 已核对的接口（base = https://developer.aliyun.com/developer/api）：
- *   GET  /my/user/getUser                                  校验 Cookie
- *   GET  /sign/getUserSpaceSignInDetail?excode=<社区code>  取 taskGroupId
- *   GET  /task/getTaskGroup?groupId=<taskGroupId>          取任务列表
- *   POST /task/actionLog                                   提交任务动作（签到）
- *   GET  /sign/assessSignInBonusQualification?taskGroupId= 领奖资格
- *   POST /sign/receiveSignInBonus {taskGroupId}            领取签到奖励
- *   GET  /score/pending/getUserTotalPendingScore?appCode=developer  待收积分
- *
- * 使用：
- *   1. [mitm] hostname = developer.aliyun.com
- *   2. [rewrite_local] 抓 Cookie（见文件末尾配置）：
- *      在阿里云 APP「首页 → 积分商城」打开一次即自动保存 Cookie。
- *   3. [task_local] 每天 9 点、21 点各跑一次（早做任务、晚收积分，
- *      与旧版的两段式逻辑一致）。
- *
- * 变量（BoxJs / $prefs）：
- *   aliyunWeb_data   Cookie（抓取自动写入，多账号用 @ 分隔）
- *   aliyunWeb_scene  场景任务开关 true/false（默认 false，接口待验证）
- *   aliyunWeb_video  视频任务开关 true/false（默认 false，接口待验证）
+ * QX 配置（已包含在任务仓库 gallery.json 中，无需手动添加）：
+ *   [rewrite_local] getUser → script-request-header 本脚本（抓 Cookie）
+ *   [task_local]    0 9,21 * * * 本脚本
+ *   [mitm]          hostname = developer.aliyun.com
+ * 变量：aliyunWeb_data（Cookie 存储）、aliyunWeb_time（默认 12）、
+ *       aliyunWeb_scene / aliyunWeb_video（默认 false）
  */
 
-// ============ 配置区 ============
 const BASE = "https://developer.aliyun.com/developer/api";
-// 社区任务组 code（与旧版一致；服务器无签到任务的组会自动跳过）
-const TASK_GROUPS = [
-  "", "ecs", "computenest", "yitian", "wuying", "cloudnative",
-  "storage", "bigdata", "database", "polardb", "viapi", "modelscope",
-  "modelstudio", "dns", "iot", "aliyun_linux", "tongyi", "devops",
-  "luoshen", "developer-ecology",
-];
-const UA_PC =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
+const UA_PC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+const UA_APP = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 AliApp(Aliyun/6.7.1) WindVane/8.7.2 1170x2532 WK";
 const CK_KEY = "aliyunWeb_data";
-// ================================
+
+// 19 个社区（与旧脚本一致的顺序与名称）
+const TASK_GROUPS = [
+  ["", "我的社区"], ["ecs", "弹性计算"], ["computenest", "计算巢"], ["yitian", "倚天"],
+  ["wuying", "无影"], ["cloudnative", "云原生"], ["viapi", "视觉智能"], ["iot", "物联网"],
+  ["aliyun_linux", "龙蜥操作系统"], ["tongyi", "通义大模型"], ["storage", "云存储"],
+  ["luoshen", "飞天洛神云网络"], ["database", "数据库"], ["polardb", "PolarDB开源"],
+  ["bigdata", "大数据与机器学习"], ["modelscope", "ModelScope模型即服务"],
+  ["dns", "域名解析DNS"], ["devops", "云效DevOps"], ["modelstudio", "百炼大模型"],
+];
 
 const isCapture = typeof $request !== "undefined";
+if (isCapture) captureCookie(); else main();
 
-if (isCapture) {
-  captureCookie();
-} else {
-  main();
+// ---------------- 基础工具 ----------------
+function getPref(key, def) {
+  const v = $prefs.valueForKey(key);
+  return v === undefined || v === null || v === "" ? def : v;
+}
+const sleep = (s) => new Promise((r) => setTimeout(r, s * 1000));
+const randDelay = () => sleep(1 + Math.floor(Math.random() * 2)); // 旧脚本：每步随机 1–2 秒
+const randInt = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+function queryStr(obj) {
+  return Object.keys(obj).filter((k) => obj[k] !== undefined && obj[k] !== null)
+    .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(obj[k])}`).join("&");
+}
+function fetchRaw(options) {
+  const withTimeout = Promise.race([
+    $task.fetch(options),
+    new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 10000)),
+  ]);
+  return withTimeout.then((r) => r, () => null);
+}
+// 旧脚本 Request 语义：POST 的 params 拼 URL 查询串；body 默认 form 编码，dataType='json' 时 JSON
+async function api(cookie, method, path, { params, body, dataType, headers } = {}) {
+  let url = path.startsWith("http") ? path : BASE + path;
+  if (method === "POST" && params) url += (url.includes("?") ? "&" : "?") + queryStr(params);
+  if (method === "GET" && params) url += (url.includes("?") ? "&" : "?") + queryStr(params);
+  const options = {
+    url, method,
+    headers: Object.assign({
+      Cookie: cookie, "User-Agent": UA_PC, Referer: "https://developer.aliyun.com/",
+    }, headers || {}),
+  };
+  if (body !== undefined) {
+    if (dataType === "json") {
+      options.headers["Content-Type"] = "application/json;charset=UTF-8";
+      options.body = JSON.stringify(body);
+    } else {
+      options.headers["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8";
+      options.body = queryStr(body);
+    }
+  }
+  const resp = await fetchRaw(options);
+  if (!resp) return null;
+  try { return JSON.parse(resp.body || "{}"); } catch (e) { return resp.body; }
+}
+async function fetchText(cookie, url) {
+  const resp = await fetchRaw({
+    url, method: "GET",
+    headers: { Cookie: cookie, "User-Agent": UA_PC, Referer: "https://developer.aliyun.com/" },
+  });
+  return resp ? String(resp.body || "") : "";
+}
+const getCallback = () => "jsonp_" + Date.now() + "_" + Math.ceil(100000 * Math.random());
+function parseJSONP(text) {
+  if (!text) return null;
+  const s = String(text);
+  const a = s.indexOf("{"), b = s.lastIndexOf("}");
+  if (a < 0 || b <= a) return null;
+  try { return JSON.parse(s.slice(a, b + 1)); } catch (e) { return null; }
 }
 
+// ---------------- Cookie 抓取与账号解析 ----------------
+function loadAccounts() {
+  const raw = getPref(CK_KEY, "");
+  if (!raw) return [];
+  const t = String(raw).trim();
+  if (t.startsWith("[")) {
+    try {
+      return JSON.parse(t).filter((e) => e && e.token).map((e) => ({ token: e.token, name: e.userName || "" }));
+    } catch (e) { /* 落到下面按整串处理 */ }
+  }
+  // 历史格式：整串就是一个 Cookie（里面可能含 @，绝不能按 @ 切分）
+  return [{ token: t, name: "" }];
+}
+function saveAccounts(list) {
+  $prefs.setValueForKey(JSON.stringify(list.map((a) => ({ token: a.token, userName: a.name || "" }))), CK_KEY);
+}
 function captureCookie() {
   try {
     const headers = $request.headers || {};
     const cookie = headers["Cookie"] || headers["cookie"] || "";
-    if (cookie && /cna=|c_csrf=|login_aliyunid=/.test(cookie)) {
-      const uidOf = (c) => (String(c).match(/login_aliyunid=([^;]+)/) || [])[1] || null;
-      const old = $prefs.valueForKey(CK_KEY) || "";
-      const list = old.split("@").map((s) => s.trim()).filter(Boolean);
-      const uid = uidOf(cookie);
-      const idx = uid ? list.findIndex((c) => uidOf(c) === uid) : -1;
+    if (cookie && /cna=|c_csrf=|login_aliyunid/.test(cookie)) {
+      const cnaOf = (c) => (String(c).match(/cna=([^;]+)/) || [])[1] || null;
+      const list = loadAccounts();
+      const cna = cnaOf(cookie);
+      const idx = cna ? list.findIndex((a) => cnaOf(a.token) === cna) : list.findIndex((a) => a.token === cookie);
       if (idx >= 0) {
-        if (list[idx] !== cookie) {
-          list[idx] = cookie; // 同一账号的新 Cookie：替换旧的，不当成新账号
-          $prefs.setValueForKey(list.join("@"), CK_KEY);
+        if (list[idx].token !== cookie) {
+          list[idx].token = cookie;
+          saveAccounts(list);
           $notify("阿里云社区", "✅ Cookie 已更新", "同一账号，旧 Cookie 已替换。");
         }
-      } else if (!list.includes(cookie)) {
-        list.push(cookie);
-        $prefs.setValueForKey(list.join("@"), CK_KEY);
+      } else {
+        list.push({ token: cookie, name: "" });
+        saveAccounts(list);
         $notify("阿里云社区", "✅ Cookie 抓取成功", "已保存，可运行每日任务脚本。");
       }
     }
@@ -81,154 +147,302 @@ function captureCookie() {
   $done({});
 }
 
-function getPref(key, def) {
-  const v = $prefs.valueForKey(key);
-  return v === undefined || v === null || v === "" ? def : v;
+// ---------------- CSRF（三套，互不通用） ----------------
+async function getCsrfToken(cookie, objectId, type) {
+  const resp = await fetchRaw({
+    url: "https://developer.aliyun.com/csrfToken", method: "GET",
+    headers: { Cookie: cookie, "User-Agent": UA_APP, Referer: `https://developer.aliyun.com/${type}/${objectId}` },
+  });
+  if (!resp) return "";
+  try { return JSON.parse(resp.body || "{}").token || ""; } catch (e) { return ""; }
+}
+async function getUccCsrfToken(cookie) {
+  const url = "https://ucc.aliyun.com/uccPagingComponent/getUser?" +
+    queryStr({ uccCsrfToken: "", callback: getCallback() });
+  const resp = await fetchRaw({ url, method: "GET", headers: { Cookie: cookie, "User-Agent": UA_PC } });
+  const obj = resp ? parseJSONP(resp.body) : null;
+  return (obj && obj.data && obj.data.uccCsrfToken) || "";
 }
 
-function sleep(sec) {
-  return new Promise((r) => setTimeout(r, sec * 1000));
+// ---------------- 签到 / 领奖 ----------------
+async function getTaskGroupId(cookie, code) {
+  const res = await api(cookie, "GET", "/sign/getUserSpaceSignInDetail", { params: { excode: code } });
+  return (res && res.data && res.data.taskGroupId) || null;
 }
-const randDelay = () => sleep(1 + Math.floor(Math.random() * 2));
-
-function fetchJSON(cookie, method, path, body) {
-  const options = {
-    url: BASE + path,
-    method: method,
-    headers: {
-      Cookie: cookie,
-      "User-Agent": UA_PC,
-      Referer: "https://developer.aliyun.com/",
-      "Content-Type": "application/json;charset=UTF-8",
-    },
-  };
-  if (body !== undefined) options.body = JSON.stringify(body);
-  return $task.fetch(options).then(
-    (resp) => {
-      try {
-        return JSON.parse(resp.body || "{}");
-      } catch (e) {
-        console.log(`[阿里云社区] 非 JSON 响应 ${path}: ${(resp.body || "").slice(0, 120)}`);
-        return null;
+// 旧脚本 getTasks：只取启用窗口内“最后一个”任务的动作；窗口字段优先 gmtEnable*，兼容 gmt*
+async function getSignAction(cookie, taskGroupId) {
+  const res = await api(cookie, "GET", "/task/getTaskGroup", { params: { groupId: taskGroupId } });
+  const list = (res && res.data && res.data.taskList) || [];
+  const now = Date.now();
+  let action = null;
+  for (const task of list) {
+    const start = task.gmtEnableStart !== undefined ? task.gmtEnableStart : task.gmtStart;
+    const end = task.gmtEnableEnd !== undefined ? task.gmtEnableEnd : task.gmtEnd;
+    if (start !== undefined && end !== undefined && !(start <= now && now <= end)) continue;
+    try {
+      const rule = JSON.parse(String(task.finishRule || "{}").replace(/&quot;/g, '"'));
+      const a0 = rule.actions && rule.actions[0];
+      if (a0 && a0.actionCode) {
+        const objectId = a0.objectId || (rule.conditions && rule.conditions[0] && rule.conditions[0].objectId);
+        action = { actionCode: a0.actionCode, activityCode: a0.actionCode, objectId };
       }
-    },
-    (err) => {
-      console.log(`[阿里云社区] 请求失败 ${path}: ${JSON.stringify(err)}`);
-      return null;
-    }
-  );
+    } catch (e) {}
+  }
+  return action;
+}
+async function signin(cookie, action, groupName, log) {
+  if (!action) { log(`✅ 签到 - ${groupName}: 该社区无签到任务`); return; }
+  const res = await api(cookie, "POST", "/task/actionLog", { body: action }); // form 编码
+  log(`✅ 签到 - ${groupName}: ${(res && (res.message || res.msg)) || "已提交"}`);
+}
+async function assessAndReceive(cookie, taskGroupId, groupName, log) {
+  if (!taskGroupId) return 0;
+  const assess = await api(cookie, "GET", "/sign/assessSignInBonusQualification", { params: { taskGroupId } });
+  if (!(assess && assess.data)) return 0;
+  const bonus = await api(cookie, "POST", "/sign/receiveSignInBonus", { body: { taskGroupId } }); // form
+  if (bonus && String(bonus.code) === "200") {
+    const pts = Number(bonus.data) || 0;
+    log(`🎁 ${groupName} 签到抽奖: 获得 ${pts} 积分`);
+    return pts;
+  }
+  log(`🎁 ${groupName} 签到抽奖: ${(bonus && bonus.message) || "失败"}`);
+  return 0;
 }
 
-async function runAccount(cookie, idx) {
-  const logs = [];
-  const log = (s) => {
-    console.log(s);
-    logs.push(s);
-  };
+// ---------------- HTML 列表页提取（替代 Cheerio，正则实现） ----------------
+function extractDataIds(html, scopeMarker, itemMarker) {
+  let s = String(html || "");
+  if (scopeMarker) {
+    const i = s.indexOf(scopeMarker);
+    if (i >= 0) s = s.slice(i);
+  }
+  const ids = [];
+  const chunks = itemMarker ? s.split(itemMarker) : [s];
+  for (const c of chunks) {
+    const m = c.match(/data-id="(\d+)"/);
+    if (m) ids.push(m[1]);
+  }
+  return ids;
+}
+async function getArticleId(cookie) {
+  const html = await fetchText(cookie, `https://developer.aliyun.com/group/aliware/article_hot?pageNum=${randInt(1, 31)}`);
+  const ids = extractDataIds(html, "community-detail-content", "feed-item");
+  return ids.length ? pick(ids) : null;
+}
+async function getEbookId(cookie) {
+  const html = await fetchText(cookie, `https://developer.aliyun.com/ebook/index/__0_0_0_${randInt(1, 501)}`);
+  const s = String(html || "");
+  const i = s.indexOf("ebook-home-list");
+  const scope = i >= 0 ? s.slice(i) : s;
+  const ids = [];
+  for (const chunk of scope.split("ebook-home-item")) {
+    const m = chunk.match(/href="\/ebook\/([^"]+)"/);
+    if (m) ids.push(m[1]);
+  }
+  return ids.length ? pick(ids) : null;
+}
+async function getAsk(cookie) {
+  const html = await fetchText(cookie, `https://developer.aliyun.com/ask?pageNum=${randInt(1, 31)}`);
+  const s = String(html || "");
+  const asks = [];
+  for (const chunk of s.split("askProduct-item")) {
+    const idM = chunk.match(/data-id="(\d+)"/);
+    if (!idM) continue;
+    const ansM = chunk.match(/askProduct-item-info-answer[\s\S]{0,200}?(\d+)/);
+    const answer = ansM ? parseInt(ansM[1], 10) : 0;
+    if (answer > 0) asks.push({ id: idM[1], answer });
+  }
+  return asks.length ? pick(asks) : null;
+}
+async function getAskAnswerId(cookie, ask) {
+  const html = await fetchText(cookie, `https://developer.aliyun.com/ask/${ask.id}`);
+  const ids = extractDataIds(html, "answer-list", "answer-item");
+  if (!ids.length) return null;
+  return pick(ids);
+}
 
-  // 1) 校验 Cookie
-  const user = await fetchJSON(cookie, "GET", "/my/user/getUser");
+// ---------------- 互动任务（不走 actionLog，后端自动记账） ----------------
+async function likeOrNotLike(cookie, objectId, actionCode, status) {
+  const token = await getUccCsrfToken(cookie);
+  const url = "https://ucc.aliyun.com/uccPagingComponent/likeOrNotLike?" + queryStr({
+    bizCategory: "yq-article", actionCode, objectId, status,
+    uccCsrfToken: token, callback: getCallback(),
+  });
+  await fetchRaw({ url, method: "GET", headers: { Cookie: cookie, "User-Agent": UA_PC } });
+}
+async function addComment(cookie, articleId) {
+  const token = await getUccCsrfToken(cookie);
+  const url = "https://ucc.aliyun.com/uccPagingComponent/addComment?" + queryStr({
+    content: "很有用的文章，非常受用，感谢博主", objectId: articleId,
+    bizCategory: "yq-comment-type-article", commentType: 0,
+    sourceAppCode: "developer-ecology", sourceBizCategory: "developer-ecology-group",
+    uccCsrfToken: token, callback: getCallback(),
+  });
+  await fetchRaw({ url, method: "GET", headers: { Cookie: cookie, "User-Agent": UA_PC } });
+}
+async function voteAnswer(cookie, askId, answerId) {
+  const csrf = await getCsrfToken(cookie, askId, "ask");
+  const res = await api(cookie, "POST", "/my/ask/voteAnswer", {
+    params: { p_csrf: csrf }, body: { id: answerId, votes: 1 },
+    headers: { "User-Agent": UA_APP, Referer: `https://developer.aliyun.com/ask/${askId}` },
+  });
+  return res;
+}
+async function addBookComment(cookie, ebookId, log) {
+  const csrf = await getCsrfToken(cookie, ebookId, "ebook");
+  const res = await api(cookie, "POST", "/ebook/mark/add", {
+    params: { p_csrf: csrf }, body: { eBookId: ebookId, score: 10, content: "很棒的一本书" },
+    dataType: "json",
+    headers: { "User-Agent": UA_APP, Referer: `https://developer.aliyun.com/ebook/${ebookId}` },
+  });
+  log(res && String(res.code) === "200" ? "📖 电子书评价: 成功" : `📖 电子书评价: ${(res && res.message) || "失败"}`);
+}
+async function getFavors(cookie) {
+  const res = await api(cookie, "GET", "/my/subscribe/listUserFavor", { params: { pageNum: 1, pageSize: 10, type: 1 } });
+  return (res && res.data && res.data.list) || [];
+}
+
+// ---------------- 场景任务（可选，aliyunWeb_scene=true） ----------------
+async function doScene(cookie, log) {
+  const csrfM = String(cookie).match(/c_csrf=([^;]*)/);
+  const c_csrf = csrfM ? csrfM[1] : "";
+  const ADC = "https://developer.aliyun.com/adc/api/";
+  const adcGet = (path, params) => api(cookie, "GET", ADC + path, { params, headers: { Referer: "https://developer.aliyun.com/adc/labs/" } });
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const listRes = await adcGet("getSceneList", { tags: ",", difficulty: "", orderBy: "useCountTotal", pageNum: randInt(1, 26), pageSize: 21 });
+    const list = (listRes && listRes.data && listRes.data.list) || [];
+    if (!list.length) { log("🧪 场景任务: 无可用场景"); return; }
+    const sceneId = pick(list).id;
+    const detail = await adcGet("getSceneDetailPageInfoById", { id: sceneId });
+    const vo = detail && detail.data && detail.data.developerAdcExperienceStatusVO;
+    if (!vo || String(vo.buttonCode) !== "1") continue;
+    const start = await adcGet("getSceneStartPageInfoById", { id: sceneId });
+    if (!start || !start.data) continue;
+    const resourceFrom = String(start.data.resourceFrom || "").includes("1") ? "1" : "2";
+    if (resourceFrom !== "2") continue;
+    const csrfHeaders = { H_csrf: c_csrf, "X-XSRF-TOKEN": c_csrf, "User-Agent": UA_APP };
+    await api(cookie, "POST", ADC + "startSceneById", { params: { p_csrf: c_csrf }, body: { id: sceneId, resourceFrom }, headers: csrfHeaders });
+    const close = await api(cookie, "POST", ADC + "closeSceneById", { params: { p_csrf: c_csrf }, body: { sceneId, forceClose: "true" }, headers: csrfHeaders });
+    log(`🧪 场景任务: 已完成一个场景 (${(close && close.message) || "已提交"})`);
+    return;
+  }
+  log("🧪 场景任务: 多次尝试未找到可做场景，跳过");
+}
+
+// ---------------- 每账号主流程 ----------------
+async function runAccount(acct, idx, seenUcc, summary) {
+  const cookie = acct.token;
+  const logs = [];
+  const log = (s) => { console.log(s); logs.push(s); };
+
+  const user = await api(cookie, "GET", "/my/user/getUser");
   if (!user || !(user.data || user.success)) {
     log(`账号${idx}: ❌ Cookie 无效或已过期，请在 APP 积分商城重新打开一次抓取`);
     return logs;
   }
-  log(`账号${idx}: ✅ 登录校验通过`);
-  log(`账号${idx} 用户数据: ${JSON.stringify(user.data || {}).slice(0, 200)}`);
+  const uccId = user.data && user.data.uccId;
+  if (uccId && seenUcc.has(uccId)) {
+    log(`账号${idx}: 与前面账号为同一账号 (uccId 相同)，跳过`);
+    return logs;
+  }
+  if (uccId) seenUcc.add(uccId);
+  const nick = (user.data && user.data.nickname) || `账号${idx}`;
+  log(`账号${idx} (${nick}): ✅ 登录校验通过`);
 
+  const scoreRes = await api(cookie, "GET", "/my/score/getUserScore", { params: { appCode: "developer" } });
+  const startScore = scoreRes && scoreRes.data !== undefined ? Number(scoreRes.data) || 0 : null;
+  if (startScore !== null) log(`当前总积分: ${startScore}`);
+
+  const controlTime = parseInt(getPref("aliyunWeb_time", "12"), 10) || 12;
+  const hour = new Date().getHours();
   let gained = 0;
 
-  // 2) 遍历任务组：取 taskGroupId → 拉任务 → 做签到动作 → 领奖
-  for (const code of TASK_GROUPS) {
-    const detail = await fetchJSON(
-      cookie, "GET", `/sign/getUserSpaceSignInDetail?excode=${encodeURIComponent(code)}`
-    );
-    const taskGroupId = detail && detail.data && detail.data.taskGroupId;
-    if (detail && detail.data) {
-      log(`  [${code || "我的社区"}] 签到详情: ${JSON.stringify(detail.data).slice(0, 400)}`);
-    }
-    if (!taskGroupId) continue; // 该社区无签到任务，跳过
-
-    const group = await fetchJSON(cookie, "GET", `/task/getTaskGroup?groupId=${taskGroupId}`);
-    const taskList = (group && group.data && group.data.taskList) || [];
-
-    for (const task of taskList) {
-      // finishRule 里带 actions（要提交的动作）和 objectId，实时解析、不用写死
-      let action = null;
-      try {
-        const rule = JSON.parse(String(task.finishRule || "{}").replace(/&quot;/g, '"'));
-        action = (rule.actions && rule.actions[0]) || null;
-        if (action && rule.conditions && rule.conditions[0]) {
-          action.objectId = rule.conditions[0].objectId;
-        }
-      } catch (e) {}
-      if (!action) continue;
-      // 不在活动期内的任务必然失败（未开始/已过期），跳过不提交
-      const now = Date.now();
-      if ((task.gmtStart && now < task.gmtStart) || (task.gmtEnd && now > task.gmtEnd)) {
-        log(`  [${code || "我的社区"}] ${task.name || task.taskName || "任务"}: 不在活动期内，跳过`);
-        continue;
-      }
-      log(`  [${code || "我的社区"}] 提交动作: ${JSON.stringify(action).slice(0, 200)}`);
-      const res = await fetchJSON(cookie, "POST", "/task/actionLog", action);
-      if (res) log(`  [${code || "我的社区"}] ${task.taskName || task.name || "签到任务"}: ${JSON.stringify(res).slice(0, 200)}`);
+  if (hour < controlTime) {
+    // ===== 上午：做任务 =====
+    for (const [code, name] of TASK_GROUPS) {
+      const gid = await getTaskGroupId(cookie, code);
+      if (!gid) continue;
+      const action = await getSignAction(cookie, gid);
+      await signin(cookie, action, name, log);
+      gained += await assessAndReceive(cookie, gid, name, log);
       await randDelay();
     }
-
-    // 领奖资格 → 领奖
-    const assess = await fetchJSON(
-      cookie, "GET", `/sign/assessSignInBonusQualification?taskGroupId=${taskGroupId}`
-    );
-    if (assess && assess.data) {
-      const bonus = await fetchJSON(cookie, "POST", "/sign/receiveSignInBonus", { taskGroupId });
-      if (bonus && bonus.data) {
-        gained += Number(bonus.data) || 0;
-        log(`  [${code || "我的社区"}] 领取签到奖励: ${bonus.data} 积分`);
-      }
-    }
+    // 电子书评价 ×1
+    try {
+      const ebookId = await getEbookId(cookie);
+      if (ebookId) await addBookComment(cookie, ebookId, log);
+    } catch (e) { log("📖 电子书评价: 异常跳过"); }
     await randDelay();
+    // 文章/问答互动 ×5 轮
+    for (let i = 0; i < 5; i++) {
+      try {
+        const articleId = await getArticleId(cookie);
+        if (articleId) {
+          await likeOrNotLike(cookie, articleId, "aliyun-public-like", 0);
+          await likeOrNotLike(cookie, articleId, "aliyun-public-favorite", 0);
+          log(`👍 第${i + 1}轮: 文章点赞+收藏完成`);
+          if (i === 0) {
+            await addComment(cookie, articleId);
+            await likeOrNotLike(cookie, articleId, "aliyun-public-share", 0);
+            log("💬 第一轮: 文章评论+分享完成");
+          }
+        }
+        const ask = await getAsk(cookie);
+        if (ask) {
+          const answerId = await getAskAnswerId(cookie, ask);
+          if (answerId) { await voteAnswer(cookie, ask.id, answerId); log(`🗳 第${i + 1}轮: 问答投票完成`); }
+        }
+      } catch (e) { log(`第${i + 1}轮互动: 异常跳过`); }
+      await randDelay();
+    }
+    if (String(getPref("aliyunWeb_scene", "false")) === "true") { try { await doScene(cookie, log); } catch (e) {} }
+    if (String(getPref("aliyunWeb_video", "false")) === "true") log("🎬 视频任务: 旧脚本实现未完全还原，暂不执行");
+  } else {
+    // ===== 下午：领奖 + 收分 + 撤销互动 =====
+    for (const [code, name] of TASK_GROUPS) {
+      const gid = await getTaskGroupId(cookie, code);
+      if (!gid) continue;
+      gained += await assessAndReceive(cookie, gid, name, log);
+      await randDelay();
+    }
+    const pendingRes = await api(cookie, "GET", "/score/pending/getUserTotalPendingScore", { params: { appCode: "developer" } });
+    const pending = pendingRes && pendingRes.data !== undefined ? Number(pendingRes.data) || 0 : 0;
+    const collect = await api(cookie, "GET", "/score/pending/receiveAllPendingScore", { params: { appCode: "developer" } });
+    log(`💰 收分: 待收 ${pending}，收取结果 ${(collect && (collect.message || "已提交")) || "?"}`);
+    try {
+      const favors = await getFavors(cookie);
+      for (const item of favors) {
+        if (!item.objectId) continue;
+        await likeOrNotLike(cookie, item.objectId, "aliyun-public-like", 1);
+        await likeOrNotLike(cookie, item.objectId, "aliyun-public-favorite", 1);
+      }
+      if (favors.length) log(`↩️ 已撤销 ${favors.length} 篇文章的点赞/收藏，明日可重新计数`);
+    } catch (e) { log("↩️ 撤销互动: 异常跳过"); }
+    if (String(getPref("aliyunWeb_scene", "false")) === "true") { try { await doScene(cookie, log); } catch (e) {} }
   }
 
-  // 3) 待收积分
-  const pending = await fetchJSON(
-    cookie, "GET", "/score/pending/getUserTotalPendingScore?appCode=developer"
-  );
-  const pendingScore = pending && pending.data !== undefined ? pending.data : "?";
-  log(`账号${idx}: 本次领奖 ${gained} 积分，待收积分 ${pendingScore}`);
+  const endRes = await api(cookie, "GET", "/my/score/getUserScore", { params: { appCode: "developer" } });
+  const endScore = endRes && endRes.data !== undefined ? Number(endRes.data) || 0 : null;
+  const pendingEnd = await api(cookie, "GET", "/score/pending/getUserTotalPendingScore", { params: { appCode: "developer" } });
+  const pendingEndVal = pendingEnd && pendingEnd.data !== undefined ? pendingEnd.data : "?";
+  log(`账号${idx}: 本轮抽奖 ${gained} 积分，总积分 ${startScore !== null && endScore !== null ? `${startScore} → ${endScore}` : (endScore ?? "?")}，待收积分 ${pendingEndVal}`);
+  summary.push(...logs.slice(-4));
   return logs;
 }
 
 async function main() {
-  const raw = getPref(CK_KEY, "");
-  if (!raw) {
+  const accounts = loadAccounts();
+  if (!accounts.length) {
     $notify("阿里云社区", "❌ 没有 Cookie", "请先开 MitM，在阿里云 APP「首页→积分商城」打开一次自动抓取。");
     $done();
     return;
   }
-  // 按 login_aliyunid 去重：同一账号被抓到多次（Cookie 略有变化）只跑一次
-  const uidOf = (c) => (String(c).match(/login_aliyunid=([^;]+)/) || [])[1] || c;
-  const seen = new Set();
-  const cookies = raw.split("@").map((s) => s.trim()).filter(Boolean)
-    .filter((c) => { const u = uidOf(c); if (seen.has(u)) return false; seen.add(u); return true; });
-  console.log(`[阿里云社区] 存储条目 ${raw.split("@").filter(Boolean).length} 个，去重后账号 ${cookies.length} 个，指纹: ${cookies.map((c) => String(uidOf(c)).slice(0, 6)).join(",")}`);
-  const all = [];
-  for (let i = 0; i < cookies.length; i++) {
-    const logs = await runAccount(cookies[i], i + 1);
-    all.push(...logs);
-    if (i < cookies.length - 1) await sleep(2);
+  const seenUcc = new Set();
+  const summary = [];
+  for (let i = 0; i < accounts.length; i++) {
+    await runAccount(accounts[i], i + 1, seenUcc, summary);
+    if (i < accounts.length - 1) await sleep(2);
   }
-  $notify("阿里云社区每日任务", "执行完毕", all.slice(-6).join("\n"));
+  $notify("阿里云社区每日任务", "执行完毕", summary.slice(-8).join("\n") || "完成");
   $done();
 }
-
-/**
- * ============ QX 配置示例 ============
- *
- * [rewrite_local]
- * ^https:\/\/developer\.aliyun\.com\/developer\/api\/my\/user\/getUser url script-request-header aliyun_sign.js
- *
- * [task_local]
- * 0 9,21 * * * aliyun_sign.js, tag=阿里云社区, enabled=true
- *
- * [mitm]
- * hostname = developer.aliyun.com
- */
