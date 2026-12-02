@@ -58,9 +58,20 @@ function captureCookie() {
     const headers = $request.headers || {};
     const cookie = headers["Cookie"] || headers["cookie"] || "";
     if (cookie && /cna=|c_csrf=|login_aliyunid=/.test(cookie)) {
+      const uidOf = (c) => (String(c).match(/login_aliyunid=(\d+)/) || [])[1] || null;
       const old = $prefs.valueForKey(CK_KEY) || "";
-      if (!old.includes(cookie)) {
-        $prefs.setValueForKey(old ? old + "@" + cookie : cookie, CK_KEY);
+      const list = old.split("@").map((s) => s.trim()).filter(Boolean);
+      const uid = uidOf(cookie);
+      const idx = uid ? list.findIndex((c) => uidOf(c) === uid) : -1;
+      if (idx >= 0) {
+        if (list[idx] !== cookie) {
+          list[idx] = cookie; // 同一账号的新 Cookie：替换旧的，不当成新账号
+          $prefs.setValueForKey(list.join("@"), CK_KEY);
+          $notify("阿里云社区", "✅ Cookie 已更新", "同一账号，旧 Cookie 已替换。");
+        }
+      } else if (!list.includes(cookie)) {
+        list.push(cookie);
+        $prefs.setValueForKey(list.join("@"), CK_KEY);
         $notify("阿里云社区", "✅ Cookie 抓取成功", "已保存，可运行每日任务脚本。");
       }
     }
@@ -147,8 +158,11 @@ async function runAccount(cookie, idx) {
         }
       } catch (e) {}
       if (!action) continue;
+      // 诊断日志：打出任务的真实字段与提交内容，便于对准接口（任务名/状态/动作）
+      log(`  [${code || "我的社区"}] 任务字段: ${JSON.stringify(task).slice(0, 300)}`);
+      log(`  [${code || "我的社区"}] 提交动作: ${JSON.stringify(action).slice(0, 200)}`);
       const res = await fetchJSON(cookie, "POST", "/task/actionLog", action);
-      if (res) log(`  [${code || "我的社区"}] ${task.taskName || "签到任务"}: ${res.message || res.msg || "已提交"}`);
+      if (res) log(`  [${code || "我的社区"}] ${task.taskName || task.name || "签到任务"}: ${JSON.stringify(res).slice(0, 200)}`);
       await randDelay();
     }
 
@@ -182,7 +196,11 @@ async function main() {
     $done();
     return;
   }
-  const cookies = raw.split("@").map((s) => s.trim()).filter(Boolean);
+  // 按 login_aliyunid 去重：同一账号被抓到多次（Cookie 略有变化）只跑一次
+  const uidOf = (c) => (String(c).match(/login_aliyunid=(\d+)/) || [])[1] || c;
+  const seen = new Set();
+  const cookies = raw.split("@").map((s) => s.trim()).filter(Boolean)
+    .filter((c) => { const u = uidOf(c); if (seen.has(u)) return false; seen.add(u); return true; });
   const all = [];
   for (let i = 0; i < cookies.length; i++) {
     const logs = await runAccount(cookies[i], i + 1);
