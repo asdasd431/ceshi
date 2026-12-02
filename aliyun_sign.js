@@ -1,5 +1,5 @@
 /**
- * 阿里云社区 每日任务 —— Quantumult X 脚本 v10（按旧版 AliYunRegister.js 逻辑 1:1 移植）
+ * 阿里云社区 每日任务 —— Quantumult X 脚本 v11（按旧版 AliYunRegister.js 逻辑 1:1 移植）
  * ================================================================
  * 移植要点（均来自对旧脚本源码的逐行拆解，2026-12-02）：
  *   - 签到：每组只取“启用窗口内最后一个任务”的动作，POST /task/actionLog，
@@ -359,15 +359,24 @@ async function doScene(cookie, log) {
   const c_csrf = csrfM ? csrfM[1] : "";
   const ADC = "https://developer.aliyun.com/adc/api/";
   const adcGet = (path, params) => api(cookie, "GET", ADC + path, { params, headers: { Referer: "https://developer.aliyun.com/adc/labs/" } });
+  // 先探测参数变体（带 tags / 不带 tags / 极简），哪种能返回非空目录就用哪种
+  const variants = [
+    { tags: encodeURIComponent(","), difficulty: "", orderBy: "useCountTotal" },
+    { difficulty: "", orderBy: "useCountTotal" },
+    {},
+  ];
+  let sceneParams = null;
+  for (let v = 0; v < variants.length; v++) {
+    const probe = await adcGet("getSceneList", Object.assign({}, variants[v], { pageNum: 1, pageSize: 21 }));
+    const total = probe && probe.data && probe.data.pageInfo ? probe.data.pageInfo.totalItems : "?";
+    const n = ((probe && probe.data && probe.data.list) || []).length;
+    log(`🧪 场景探测${v + 1}: totalItems=${total}，本页 ${n} 条`);
+    if (n > 0) { sceneParams = variants[v]; break; }
+  }
+  if (!sceneParams) { log("🧪 场景任务: 各种参数下目录都为空（场景可能已下线），跳过"); return; }
   for (let attempt = 0; attempt < 5; attempt++) {
-    // 第一次先查第 1 页拿到总数，避免随机页码全落在空页上
-    const pageNum = attempt === 0 ? 1 : randInt(1, 26);
-    const listRes = await adcGet("getSceneList", { tags: encodeURIComponent(","), difficulty: "", orderBy: "useCountTotal", pageNum, pageSize: 21 });
+    const listRes = await adcGet("getSceneList", Object.assign({}, sceneParams, { pageNum: randInt(1, 10), pageSize: 21 }));
     const list = (listRes && listRes.data && listRes.data.list) || [];
-    if (attempt === 0) {
-      const pi = (listRes && listRes.data && listRes.data.pageInfo) || {};
-      log(`🧪 场景列表: 第1页 ${list.length} 条，pageInfo: ${JSON.stringify(pi).slice(0, 150)}`);
-    }
     if (!list.length) continue;
     const sceneId = pick(list).id;
     const detail = await adcGet("getSceneDetailPageInfoById", { id: sceneId });
@@ -566,9 +575,18 @@ async function runAccount(acct, idx, seenUcc, summary) {
     const collect = await api(cookie, "GET", "/score/pending/receiveAllPendingScore", { params: { appCode: "developer" } });
     log(`💰 收分: 待收 ${pending}，收取结果 ${(collect && (collect.message || "已提交")) || "?"}`);
     try {
-      const favorsRes = await api(cookie, "GET", "/my/subscribe/listUserFavor", { params: { pageNum: 1, pageSize: 10, type: 1 } });
-      const favors = (favorsRes && favorsRes.data && favorsRes.data.list) || [];
-      log(`↩️ 收藏列表: ${favors.length} 篇，回执: ${JSON.stringify(favorsRes).slice(0, 150)}`);
+      // 诊断：type=1 与 type=2 各查一次，看收藏到底记在哪一边、列表字段叫什么
+      let favorsRes = await api(cookie, "GET", "/my/subscribe/listUserFavor", { params: { pageNum: 1, pageSize: 10, type: 1 } });
+      let favors = (favorsRes && favorsRes.data && favorsRes.data.list) || [];
+      const d1 = (favorsRes && favorsRes.data) || {};
+      log(`↩️ 收藏列表(type=1): ${favors.length} 篇，size=${d1.size}，total=${d1.total}，字段: ${Object.keys(d1).join("/")}`);
+      if (!favors.length) {
+        const res2 = await api(cookie, "GET", "/my/subscribe/listUserFavor", { params: { pageNum: 1, pageSize: 10, type: 2 } });
+        const list2 = (res2 && res2.data && res2.data.list) || [];
+        const d2 = (res2 && res2.data) || {};
+        log(`↩️ 收藏列表(type=2): ${list2.length} 篇，size=${d2.size}，total=${d2.total}`);
+        if (list2.length) { favorsRes = res2; favors = list2; }
+      }
       for (const item of favors) {
         if (!item.objectId) continue;
         await likeOrNotLike(cookie, item.objectId, "aliyun-public-like", 1);
