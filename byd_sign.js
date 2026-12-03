@@ -34,6 +34,9 @@
 const GATEWAY_HOST = "common-platform-h5-gateway.bydauto.com";
 // 其他域名上签到请求的 URL 特征（正则）。默认匹配路径中带 sign / checkin / qiandao 的请求。
 const KEYWORD = /sign|checkin|qiandao/i;
+// 已确认的真实签到路径（2026-12-03 抓包实证）。抓到这个路径的样本后，
+// 其他路径的 POST 不得覆盖它，防止页面上其他活动动作把样本冲掉。
+const SIGN_PATH = "/platform-h5/sea/commonUc/activity/sign/signIn";
 // 查询类接口的路径特征：状态/日历/记录查询不是签到动作本身，抓到也不能用来签到，直接跳过。
 const QUERY_LIKE = /info|status|list|record|calendar|query|detail|history/i;
 // $prefs 存储键名，一般不用改。
@@ -69,6 +72,17 @@ function capture() {
     const method0 = ($request.method || "").toUpperCase();
     if (method0 !== "POST" || QUERY_LIKE.test(url)) {
       console.log("[比亚迪签到] 跳过非签到动作请求: " + method0 + " " + url);
+      $done({});
+      return;
+    }
+    // 样本保护：已存的是真实签到路径时，不让其他路径的 POST 覆盖
+    let thisPath = "";
+    try { thisPath = new URL(url).pathname; } catch (e) {}
+    const savedUrl = $prefs.valueForKey(KEY_URL) || "";
+    let savedPath = "";
+    try { savedPath = new URL(savedUrl).pathname; } catch (e) {}
+    if (savedPath === SIGN_PATH && thisPath !== SIGN_PATH) {
+      console.log("[比亚迪签到] 已有真实签到样本，跳过覆盖: " + url);
       $done({});
       return;
     }
