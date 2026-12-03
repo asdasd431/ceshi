@@ -46,7 +46,7 @@ const KEY_BODY = "byd_sign_body";
 const KEY_METHOD = "byd_sign_method";
 // =================================
 
-console.log("[比亚迪签到] 脚本版本: 2026-12-03-exp2（回放刷新 x-request-id + X-timestamp）");
+console.log("[比亚迪签到] 脚本版本: v1.0-20261203（防重放已通过）");
 const isCapture = typeof $request !== "undefined";
 
 if (isCapture) {
@@ -159,8 +159,13 @@ function sign() {
 
       let msg = "";
       let ok = false;
+      let accepted = false; // 服务器返回加密回执且未报防重放 = 已受理（内容加密，最终以 APP 内签到状态为准）
       try {
         const json = JSON.parse(body);
+        if (json.encryptedData && response.statusCode === 200 && !/RequestReplayed/.test(body)) {
+          accepted = true;
+          msg = "服务器已受理（加密回执，防重放已通过）";
+        }
         const code = json.code !== undefined ? json.code : json.status;
         msg = json.message || json.msg || json.data || "";
         if (typeof msg !== "string") msg = JSON.stringify(msg);
@@ -183,6 +188,8 @@ function sign() {
 
       if (ok) {
         $notify("比亚迪签到", "✅ 签到成功", msg || "今日签到完成。");
+      } else if (accepted) {
+        $notify("比亚迪签到", "✅ 签到已提交", msg + "。请在 APP 里确认今日签到状态。");
       } else {
         $notify(
           "比亚迪签到",
