@@ -46,6 +46,7 @@ const KEY_BODY = "byd_sign_body";
 const KEY_METHOD = "byd_sign_method";
 // =================================
 
+console.log("[比亚迪签到] 脚本版本: 2026-12-03-exp2（回放刷新 x-request-id + X-timestamp）");
 const isCapture = typeof $request !== "undefined";
 
 if (isCapture) {
