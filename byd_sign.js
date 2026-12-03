@@ -29,7 +29,10 @@
  */
 
 // ============ 可配置区 ============
-// 签到请求的 URL 特征（正则）。默认匹配路径中带 sign / checkin / qiandao 的请求。
+// 已确认的签到网关域名（2026-12-03 抓包实证：签到页全部请求都走这个 H5 网关，
+// 但真实签到路径不含 sign/checkin 等关键词，所以对这个域名改为“整域抓取 + 脚本内过滤”）。
+const GATEWAY_HOST = "common-platform-h5-gateway.bydauto.com";
+// 其他域名上签到请求的 URL 特征（正则）。默认匹配路径中带 sign / checkin / qiandao 的请求。
 const KEYWORD = /sign|checkin|qiandao/i;
 // 查询类接口的路径特征：状态/日历/记录查询不是签到动作本身，抓到也不能用来签到，直接跳过。
 const QUERY_LIKE = /info|status|list|record|calendar|query|detail|history/i;
@@ -52,7 +55,12 @@ if (isCapture) {
 function capture() {
   try {
     const url = $request.url || "";
-    if (!KEYWORD.test(url)) {
+    const onGateway = url.includes(GATEWAY_HOST);
+    if (onGateway) {
+      // 网关整域抓取：每个请求都记一行日志，便于事后核对路径；
+      // 是否保存为样本由下面的“POST + 非查询类”规则决定。
+      console.log("[比亚迪签到] 网关请求: " + ($request.method || "") + " " + url);
+    } else if (!KEYWORD.test(url)) {
       $done({});
       return;
     }
@@ -74,7 +82,10 @@ function capture() {
     $prefs.setValueForKey(method, KEY_METHOD);
 
     console.log("[比亚迪签到] 已抓取签到请求样本: " + url);
-    $notify("比亚迪签到", "✅ 签到请求抓取成功", "样本已保存，之后将每天自动签到。");
+    // 通知正文带上路径：抓到的到底是不是签到动作，看路径就能确认
+    let pathOnly = url;
+    try { pathOnly = new URL(url).pathname; } catch (e) {}
+    $notify("比亚迪签到", "✅ 签到请求抓取成功", "已保存样本，路径: " + pathOnly);
   } catch (e) {
     console.log("[比亚迪签到] 抓取失败: " + e);
   }
