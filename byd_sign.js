@@ -122,6 +122,17 @@ function sign() {
   // 去掉可能导致重放失败的长度头，交给 QX 自行计算
   delete headers["Content-Length"];
   delete headers["content-length"];
+  // 防重放实验：x-request-id 与 X-timestamp 是抓包实证的一次性消息头，
+  // 回放前换成全新值；其余头（含 X-H5-Token）和加密请求体原样不动。
+  const uuid = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+  });
+  for (const k of Object.keys(headers)) {
+    const lk = k.toLowerCase();
+    if (lk === "x-request-id") { headers[k] = uuid; console.log("[比亚迪签到] 已刷新 x-request-id"); }
+    if (lk === "x-timestamp") { headers[k] = String(Date.now()); console.log("[比亚迪签到] 已刷新 X-timestamp"); }
+  }
 
   // 诊断：只打字段名不打值 —— 找出触发防重放的一次性消息头是哪一个
   try {
