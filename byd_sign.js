@@ -123,6 +123,15 @@ function sign() {
   delete headers["Content-Length"];
   delete headers["content-length"];
 
+  // 诊断：只打字段名不打值 —— 找出触发防重放的一次性消息头是哪一个
+  try {
+    console.log("[比亚迪签到] 样本请求头字段: " + Object.keys(headers).join(", "));
+    const rawBody = $prefs.valueForKey(KEY_BODY) || "";
+    let bodyKeys = "";
+    try { bodyKeys = Object.keys(JSON.parse(rawBody)).join(", "); }
+    catch (e) { bodyKeys = rawBody.split("&").map((p) => p.split("=")[0]).filter(Boolean).join(", "); }
+    console.log("[比亚迪签到] 样本请求体字段: " + (bodyKeys || "(空)"));
+  } catch (e) {}
   const options = {
     url: url,
     method: $prefs.valueForKey(KEY_METHOD) || "POST",
