@@ -2,6 +2,7 @@
 #!desc=脚本托管在 GitHub(asdasd431/ceshi)，更新脚本只需推 GitHub，QX 自动拉新版
 
 [rewrite_local]
+^https?:\/\/common-platform-h5-gateway\.bydauto\.com\/ url script-request-body https://raw.githubusercontent.com/asdasd431/ceshi/main/byd_sign.js
 ^https?:\/\/[^\s]*(sign|checkin|check-in|qiandao|attendance)[^\s]* url script-request-body https://raw.githubusercontent.com/asdasd431/ceshi/main/byd_sign.js
 ^https:\/\/developer\.aliyun\.com\/developer\/api\/my\/user\/getUser url script-request-header https://raw.githubusercontent.com/asdasd431/ceshi/main/aliyun_sign.js
 
